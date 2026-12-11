@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 process.env.TZ = 'Africa/Cairo';
@@ -67,6 +68,7 @@ async function reference(data) {
 function screen() {
   notifyReceiptStatusChanged();
   const total = { textContent: '' };
+  const ownerCount = { textContent: '' };
   const search = { value: '', dataset: {}, addEventListener(_, f) { this.listener = f; },
     input(value) { this.value = value; this.listener(); } };
   const body = { rows: [], get children() { return this.rows; },
@@ -78,16 +80,17 @@ function screen() {
           get textContent() { return this.innerHTML.replace(/<[^>]+>/g, '').trim(); },
         }));
         return { dataset: { clientName: attrs.match(/data-client-name="([^"]*)"/)?.[1] }, style: {}, cells,
+          querySelector: sel => sel === '[data-owner-karta]' ? cells.find(c => c.dataset.ownerKarta) || null : null,
           querySelectorAll: sel => sel === 'td' ? cells : [] };
       });
     },
     querySelectorAll(sel) { assert.equal(sel, '[data-owner-karta]'); return this.rows.flatMap(r => r.cells.filter(c => c.dataset.ownerKarta)); },
   };
   globalThis.document = {
-    getElementById: id => ({ ownersTableBody: body, totalBalanceDisplay: total, ownerSearchInput: search })[id],
+    getElementById: id => ({ ownersTableBody: body, totalBalanceDisplay: total, ownerCountDisplay: ownerCount, ownerSearchInput: search })[id],
     querySelectorAll: sel => sel.endsWith('[data-client-name]') ? body.rows.filter(r => r.dataset.clientName !== undefined) : body.rows,
   };
-  return { body, total, search, ids: () => body.rows.filter(r => r.cells.length === 5).map(r => r.cells[3].dataset.ownerKarta) };
+  return { body, total, ownerCount, search, ids: () => body.rows.filter(r => r.cells.length === 5).map(r => r.cells[3].dataset.ownerKarta) };
 }
 function deferred() {
   let resolve;
@@ -226,13 +229,20 @@ test('rows, balances, total and local search are ready while the existing counte
   const calls = network(data, { counter: () => hold.promise });
   try {
     await loadOwners(); assert.deepEqual(ui.ids(), ['2', '1']); assert.equal(ui.total.textContent, '3.08');
-    const before = ui.body.rows.slice(); ui.search.input(' oWneR 2 '); assert.equal(ui.total.textContent, '-0.25');
+    assert.equal(ui.ownerCount.textContent, '2');
+    const before = ui.body.rows.slice(); ui.search.input(' oWneR 2 ');
+    assert.equal(ui.total.textContent, '-0.25'); assert.equal(ui.ownerCount.textContent, '1');
     hold.resolve(ok({ 'owner:2': 5 })); await tick();
     assert.equal(ui.body.rows[0], before[0]); assert.equal(ui.body.rows[1], before[1]);
     assert.equal(ui.body.rows[0].cells[3].textContent, '5'); assert.equal(ui.body.rows[1].style.display, 'none');
-    assert.equal(ui.total.textContent, '-0.25'); assert.deepEqual(calls.map(c => c.path), [summaryPath, countPath]);
-    await loadOwners(); assert.notEqual(ui.body.rows[1].style.display, 'none'); assert.equal(ui.total.textContent, '3.08');
-    ui.search.input(''); assert.equal(ui.total.textContent, '3.08'); assert.equal(calls.length, 3);
+    assert.equal(ui.total.textContent, '-0.25'); assert.equal(ui.ownerCount.textContent, '1');
+    assert.deepEqual(calls.map(c => c.path), [summaryPath, countPath]);
+    const refresh = loadOwners(); assert.equal(ui.ownerCount.textContent, '—');
+    await refresh;
+    assert.notEqual(ui.body.rows[1].style.display, 'none'); assert.equal(ui.total.textContent, '3.08');
+    assert.equal(ui.ownerCount.textContent, '2');
+    ui.search.input(''); assert.equal(ui.total.textContent, '3.08'); assert.equal(ui.ownerCount.textContent, '2');
+    assert.equal(calls.length, 3);
   } finally { hold.resolve(ok({})); }
 });
 
@@ -265,15 +275,20 @@ test('refresh with an active search keeps its text but restores all rows to the 
   const negative = ['Owner 2', '—', '-0.25'], positive = ['Owner 1', '—', '3.33'];
   const query = ' oWneR 2 ';
   await loadOwners();
+  assert.equal(ui.ownerCount.textContent, '2');
   ui.search.input(query);
   assert.deepEqual(visible(), ['Owner 2']); assert.equal(ui.total.textContent, '-0.25');
+  assert.equal(ui.ownerCount.textContent, '1');
   assert.deepEqual(await printed(), [negative]);
 
-  await loadOwners();
+  const refresh = loadOwners(); assert.equal(ui.ownerCount.textContent, '—');
+  await refresh;
   assert.equal(ui.search.value, query); assert.deepEqual(visible(), ['Owner 2', 'Owner 1']);
-  assert.equal(ui.total.textContent, '3.08'); assert.deepEqual(await printed(), [negative, positive]);
+  assert.equal(ui.total.textContent, '3.08'); assert.equal(ui.ownerCount.textContent, '2');
+  assert.deepEqual(await printed(), [negative, positive]);
   ui.search.input(query); // Only the next input event reapplies the unchanged text.
   assert.deepEqual(visible(), ['Owner 2']); assert.equal(ui.total.textContent, '-0.25');
+  assert.equal(ui.ownerCount.textContent, '1');
   assert.deepEqual(await printed(), [negative]);
   assert.equal(calls.filter(c => c.path === summaryPath).length, 2);
 });
@@ -285,23 +300,43 @@ test('primary errors and incomplete financial responses never display a made-up 
     ok([{ ...valid, summary: { balance_cents: null, activity: null } }]), ok([{ ...valid, summary: { balance_cents: 0 } }]),
     ok([{ ...valid, summary: { precision_entries: [] } }])]) {
     const calls = network({}, { primary: () => response });
-    await assert.rejects(loadOwners(), /simulated primary failure|بيانات أرصدة أصحاب المركبات غير مكتملة/);
+    const failedLoad = loadOwners();
+    assert.equal(ui.ownerCount.textContent, '—', 'hide the previous count while a refresh is pending');
+    await assert.rejects(failedLoad, /simulated primary failure|بيانات أرصدة أصحاب المركبات غير مكتملة/);
+    assert.equal(ui.ownerCount.textContent, '—', 'do not expose a stale count after failure');
     ui.search.input('x'); assert.notEqual(ui.body.rows[0].style.display, 'none');
     assert.deepEqual(ui.ids(), []); assert.equal(ui.total.textContent, '—'); assert.match(ui.body.html, /تعذر تحميل/);
     assert.deepEqual(calls.map(c => c.path), [summaryPath]);
   }
 });
 
-test('only the newest overlapping load may publish rows or errors', async () => {
+test('only the newest overlapping load may publish rows, counts, or errors', async () => {
   for (const late of [ok([summary(1, -999)]), failed()]) {
-    const ui = screen(); const old = deferred(); let n = 0;
-    const calls = network({}, { primary: () => ++n === 1 ? old.promise : ok([summary(2, 205)]) });
-    const a = loadOwners(); await loadOwners(); assert.deepEqual(ui.ids(), ['2']);
+    const ui = screen(); const old = deferred(), newer = deferred(); let n = 0;
+    const calls = network({}, { primary: () => ++n === 1 ? old.promise : newer.promise });
+    const olderLoad = loadOwners();
+    const newerLoad = loadOwners();
+
+    newer.resolve(ok([summary(2, 205), summary(3, 50)]));
+    await newerLoad;
+    assert.deepEqual(ui.ids(), ['2', '3']);
+    assert.equal(ui.ownerCount.textContent, '2');
+
     old.resolve(late);
-    if (late.ok) await a; else await assert.rejects(a, /simulated primary failure/);
-    assert.deepEqual(ui.ids(), ['2']); assert.equal(ui.total.textContent, '2.05');
+    if (late.ok) await olderLoad; else await assert.rejects(olderLoad, /simulated primary failure/);
+    assert.deepEqual(ui.ids(), ['2', '3']);
+    assert.equal(ui.total.textContent, '2.55');
+    assert.equal(ui.ownerCount.textContent, '2', 'the stale response cannot replace the newer count');
     assert.equal(calls.filter(c => c.path === countPath).length, 1);
   }
+
+  const ui = screen(); const currentError = deferred();
+  network({}, { primary: () => currentError.promise });
+  const failingLoad = loadOwners();
+  assert.equal(ui.ownerCount.textContent, '—', 'hide the previous count while the current request is pending');
+  currentError.resolve(failed());
+  await assert.rejects(failingLoad, /simulated primary failure/);
+  assert.equal(ui.ownerCount.textContent, '—', 'a current request error must not leave a stale count');
 });
 
 // Drive the registered import button, real Excel parser, createOwner and owners:changed
@@ -393,10 +428,34 @@ test('Excel import: a committed write and a failed list refresh are reported sep
   await assert.rejects(loadOwners(), /simulated primary failure/);
 });
 
+test('client-count response rejects ambiguous tuple keys instead of overwriting a group', () => {
+  const source = readFileSync(fileURLToPath(new URL('../api/stats/client-karta-counts.php', import.meta.url)), 'utf8');
+  const first = ['owner', '7:8'], second = ['owner:7', '8'];
+  assert.equal(`${first[0]}:${first[1]}`, `${second[0]}:${second[1]}`);
+  assert.notEqual(JSON.stringify(first), JSON.stringify(second));
+  assert.match(source, /\$identity\s*=\s*serialize\(\[\$clientType,\s*\$clientId\]\)/);
+  assert.match(source, /array_key_exists\(\$responseKey,\s*\$responseKeyOwners\)/);
+  assert.match(source, /\$responseKeyOwners\[\$responseKey\]\s*!==\s*\$identity/);
+  assert.match(source, /jsonError\('تعذر تمثيل هويات العملاء بشكل فريد في الاستجابة الحالية',\s*500\)/);
+});
+
+test('Customer Account Statement summary places the owner count beside total balance', () => {
+  const source = readFileSync(fileURLToPath(new URL('../entities.js', import.meta.url)), 'utf8');
+  const start = source.indexOf('class="ent-search-wrap"');
+  const end = source.indexOf('<!-- قائمة أصحاب المركبات -->', start);
+  assert.ok(start >= 0 && end > start, 'customer summary header should be present');
+  const summary = source.slice(start, end);
+  assert.match(summary, /الرصيد الكلي:\s*<span id="totalBalanceDisplay">/);
+  assert.match(summary, /عدد أصحاب المركبات:\s*<span id="ownerCountDisplay">/);
+});
+
 test('empty owners list: non-empty search hides the placeholder and clearing it restores it', async () => {
   const ui = screen(); const calls = network({ summary: [] }); await loadOwners();
   const row = ui.body.rows[0]; assert.match(row.cells[0].textContent, /لا توجد أصحاب مركبات/);
+  assert.equal(ui.ownerCount.textContent, '0');
   ui.search.input('  Owner 2 '); assert.equal(row.style.display, 'none'); assert.equal(ui.total.textContent, '0.00');
+  assert.equal(ui.ownerCount.textContent, '0');
   ui.search.input('  '); assert.equal(row.style.display, ''); assert.equal(ui.total.textContent, '0.00');
+  assert.equal(ui.ownerCount.textContent, '0');
   assert.deepEqual(calls.map(c => c.path), [summaryPath]);
 });

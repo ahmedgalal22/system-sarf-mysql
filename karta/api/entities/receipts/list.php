@@ -15,6 +15,7 @@ if (!isMethod('GET')) jsonMethodNotAllowed('GET');
 
 try {
     $repo = new ReceiptRepository(getDB());
+    $repo->requirePaymentStatusPaidAtColumn();
 
     $filters = [];
     foreach (['client_id', 'payout_status', 'from_date', 'to_date', 'receipt_number'] as $key) {
@@ -32,7 +33,7 @@ try {
 
     jsonSuccess($receipts);
 
-} catch (PDOException $e) {
+} catch (Throwable $e) {
     error_log('[RECEIPTS LIST] ' . $e->getMessage());
     jsonError('خطأ في الخادم', 500);
 }

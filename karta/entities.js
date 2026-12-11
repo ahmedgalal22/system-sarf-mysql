@@ -352,6 +352,7 @@ let _activeOwnerDetailsTab = 'movements';
 let _lastOwnerDetailsClientId = null;
 let _ownerDetailsLoadSeq = 0;
 let _ownerListLoadSeq = 0;
+let _ownerListCountReady = false;
 const _pendingOwnerListCounts = new Set(); // in-flight request handles, not cached values
 let _ownerAccountDetailRows = [];
 let _ownerAccSearchQuery = '';
@@ -471,6 +472,9 @@ function _renderCustomersShell() {
         <input id="ownerSearchInput" type="text" class="ent-search-input" placeholder="🔍 ابحث عن صاحب مركبة..." style="flex:1;min-width:200px;">
         <div style="background:linear-gradient(135deg,#1e40af,#3b82f6);color:#fff;padding:8px 20px;border-radius:12px;font-weight:700;font-size:0.875rem;white-space:nowrap;">
           الرصيد الكلي: <span id="totalBalanceDisplay">—</span>
+        </div>
+        <div style="background:linear-gradient(135deg,#0f766e,#10b981);color:#fff;padding:8px 20px;border-radius:12px;font-weight:700;font-size:0.875rem;white-space:nowrap;">
+          عدد أصحاب المركبات: <span id="ownerCountDisplay">—</span>
         </div>
       </div>
 
@@ -638,6 +642,22 @@ async function _saveFromAddModal() {
 
 
 
+function _updateOwnerCount() {
+  const el = document.getElementById('ownerCountDisplay');
+  if (!el) return;
+  if (!_ownerListCountReady) {
+    el.textContent = '—';
+    return;
+  }
+
+  let count = 0;
+  document.querySelectorAll('#ownersTableBody tr[data-client-name]').forEach(tr => {
+    if (tr.style.display === 'none' || !tr.querySelector('[data-owner-karta]')) return;
+    count++;
+  });
+  el.textContent = String(count);
+}
+
 function _updateTotalBalance() {
   let total = 0;
   document.querySelectorAll('#ownersTableBody tr').forEach(tr => {
@@ -795,16 +815,19 @@ function _filterOwnerList() {
     tr.style.display = (!query || tr.dataset.clientName.includes(query)) ? '' : 'none';
   });
   if (rows.length) _updateTotalBalance();
+  _updateOwnerCount();
 }
 
 async function loadOwners(options = {}) {
   const seq = ++_ownerListLoadSeq;
+  _ownerListCountReady = false;
   if (!document.getElementById('ownersTableBody')) {
     _renderShell();
   }
 
   const ownersTbody = document.getElementById('ownersTableBody');
   if (!ownersTbody) return;
+  _updateOwnerCount();
 
   // Show loading indicator on first render only
   if (ownersTbody.children.length === 0) {
@@ -816,9 +839,11 @@ async function loadOwners(options = {}) {
     owners = await OwnerListRepository.getAll(options);
   } catch (err) {
     if (seq === _ownerListLoadSeq) {
+      _ownerListCountReady = false;
       ownersTbody.innerHTML = '<tr><td colspan="5" class="text-center p-6">تعذر تحميل أرصدة أصحاب المركبات</td></tr>';
       const total = document.getElementById('totalBalanceDisplay');
       if (total) total.textContent = '—';
+      _updateOwnerCount();
     }
     throw err;
   }
@@ -833,6 +858,8 @@ async function loadOwners(options = {}) {
     ).join('');
   }
   // A reload retains the search text, but only an input event filters the new rows.
+  _ownerListCountReady = true;
+  _updateOwnerCount();
   _updateTotalBalance();
   const searchInput = document.getElementById('ownerSearchInput');
   if (searchInput && !searchInput.dataset.bound) {

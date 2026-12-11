@@ -44,9 +44,10 @@ CREATE TABLE IF NOT EXISTS receipts (
   company_phone     VARCHAR(50)   DEFAULT NULL,
 
   -- Payout state (managed by client financial engine)
-  payout_status     ENUM('paid','unpaid','partial','cancelled') NOT NULL DEFAULT 'unpaid',
-  payment_status    VARCHAR(20)   DEFAULT NULL,
-  paid_at           DATETIME(3)   DEFAULT NULL,
+  payout_status             ENUM('paid','unpaid','partial','cancelled') NOT NULL DEFAULT 'unpaid',
+  payment_status            VARCHAR(20)   DEFAULT NULL,
+  payment_status_paid_at    DATETIME(3)   DEFAULT NULL,
+  paid_at                   DATETIME(3)   DEFAULT NULL,
   account_type      VARCHAR(20)   DEFAULT NULL,
 
   -- Raw financial values (integer cents — stored as-is from client)

@@ -83,7 +83,7 @@ function createReceiptFilterState() {
     paymentStatus: 'all',
     from: '',
     to: '',
-    sortByPayoutDate: false,
+    sortByPaymentStatusPaidAt: false,
   };
 }
 
@@ -154,12 +154,12 @@ function _updatePaymentStatusButtonStyles() {
   });
 }
 
-function _updateSortButtonStyle() {
+function _updatePaymentStatusPaidAtSortButtonStyle() {
   const page = getPage();
   if (!page) return;
-  const btn = page.querySelector('[data-action="sort-by-payout-date"]');
+  const btn = page.querySelector('[data-action="sort-by-payment-status-paid-at"]');
   if (btn) {
-    btn.style.cssText = STATE.filters.receipts.sortByPayoutDate
+    btn.style.cssText = STATE.filters.receipts.sortByPaymentStatusPaidAt
       ? 'background:#7c3aed;color:#fff;border-color:#7c3aed;'
       : '';
   }
@@ -582,6 +582,7 @@ function getReceiptCardsFiltered() {
  *
  * Client-side summary computation. Uses getDisplayRowsForReceipt()
  * so row-level filters (company, vehicle, karta, type) affect the totals.
+ * Each unique persisted receipt record (receipts.id) is one form; its nested rows are individual kartas.
  *
  * Used when client-side filters are active (status, row-level) and
  * meta.summary does not apply. Also called by frozen print system.
@@ -605,6 +606,7 @@ function summarizeReceipts(records) {
       if (seenIds.has(idKey)) return acc;
       seenIds.add(idKey);
     }
+    acc.formCount += 1;
     acc.netDue += toNumber(record.net_due);
     acc.netTotal += toNumber(record.net_total);
     acc.paid += toNumber(record.paid);
@@ -615,7 +617,7 @@ function summarizeReceipts(records) {
     acc.ohda += sumVisibleRowField(rows, 'ohda');
     acc.sarf += sumReceiptSarf(record, rows);
     return acc;
-  }, { netDue: 0, netTotal: 0, paid: 0, count: 0, weight: 0, noloon: 0, ohda: 0, sarf: 0 });
+  }, { formCount: 0, netDue: 0, netTotal: 0, paid: 0, count: 0, weight: 0, noloon: 0, ohda: 0, sarf: 0 });
 }
 
 
@@ -711,7 +713,7 @@ function renderReceiptsControls() {
       <button type="button" data-action="clear-receipt-dates" class="range-btn">مسح</button>
       <button type="button" data-action="print-filtered" data-tab="receipts" class="pdf-btn"${outputDisabled}>📄 تصدير PDF</button>
       <button type="button" data-action="export-excel-filtered" data-tab="receipts" class="excel-btn"${outputDisabled}>📊 تصدير Excel</button>
-       <button type="button" data-action="sort-by-payout-date" class="range-btn" style="${f.sortByPayoutDate ? 'background:#7c3aed;color:#fff;border-color:#7c3aed;' : ''}">📅 تنظيم الصرف</button>
+       <button type="button" data-action="sort-by-payment-status-paid-at" class="range-btn" style="${f.sortByPaymentStatusPaidAt ? 'background:#7c3aed;color:#fff;border-color:#7c3aed;' : ''}">📅 تنظيم المدفوعات</button>
       <div class="status-filter-group" data-filter-group="disbursement" style="display:flex;gap:6px;align-items:flex-end;">
         <button type="button" data-action="status-filter" data-status="all"
           class="range-btn" style="${normalizeStatusFilterValue(f.status) === 'all' ? 'background:#2563eb;color:#fff;border-color:#2563eb;' : ''}">📋 الكل</button>
@@ -744,6 +746,8 @@ function _resolveReceiptSummaryMetrics(_preFiltered) {
   const useServerSummary = (statusFilter === 'all' && paymentStatusFilter === 'all' && !hasRowFilter && STATE.meta?.summary);
   const filtered = _preFiltered || getReceiptCardsFiltered();
   const clientSums = summarizeReceipts(filtered);
+  // The API summary has row and financial aggregates, but no form total. Count distinct
+  // receipt records from the same complete result set and filters used by this page.
   return useServerSummary
     ? {
         netDue:  STATE.meta.summary.net_due  ?? 0,
@@ -753,6 +757,7 @@ function _resolveReceiptSummaryMetrics(_preFiltered) {
         weight:  STATE.meta.summary.weight   ?? 0,
         noloon:  STATE.meta.summary.noloon   ?? 0,
         ohda:    STATE.meta.summary.ohda     ?? 0,
+        formCount: clientSums.formCount,
         sarf:    clientSums.sarf,
       }
     : clientSums;
@@ -765,6 +770,7 @@ function renderSummaryCards(_preFiltered) {
     <div class="summary-grid summary-grid--receipts">
       ${summaryCard('💰 إجمالي المدفوع', centsToMoney(sums.paid), 'summary-card--violet')}
       ${summaryCard('🗂️ عدد الكارتات', String(sums.count), 'summary-card--blue')}
+      ${summaryCard('📝 عدد النماذج', String(sums.formCount), 'summary-card--green')}
       ${summaryCard('💵 إجمالي الصرف', fmtMoney(sums.sarf), 'summary-card--orange')}
     </div>
   `;
@@ -888,6 +894,35 @@ function buildReceiptCardHtml(record, opts = {}) {
   `;
 }
 
+function _getReceiptPaymentStatusPaidAtTimestamp(record) {
+  const raw = record?.payment_status_paid_at;
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:([zZ])|([+-])(\d{2}):?(\d{2}))?$/.exec(raw.trim());
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const millisecond = Number((match[7] || '').slice(0, 3).padEnd(3, '0'));
+  if (year < 1000 || month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null;
+
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second, millisecond));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() + 1 !== month || date.getUTCDate() !== day) return null;
+
+  if (match[9]) {
+    const offsetHour = Number(match[10]);
+    const offsetMinute = Number(match[11]);
+    if (offsetHour > 23 || offsetMinute > 59) return null;
+    const offset = (offsetHour * 60 + offsetMinute) * (match[9] === '+' ? 1 : -1);
+    return date.getTime() - offset * 60_000;
+  }
+  return date.getTime();
+}
+
 function renderReceiptList(_preFiltered) {
   const container = document.getElementById('receiptsList');
   if (!container) return;
@@ -911,25 +946,23 @@ function renderReceiptList(_preFiltered) {
 
   // ── Sort pipeline (data-driven, never mutates source) ──
   const sorted = [...filtered];
-  if (STATE.filters.receipts.sortByPayoutDate) {
-    // Receipts with disbursed rows first, then by most recent status_updated_at / paid_at DESC
-    sorted.sort((a, b) => {
-      const aRows = getDisplayRowsForReceipt(a).filter(r => r._type !== 'separator');
-      const bRows = getDisplayRowsForReceipt(b).filter(r => r._type !== 'separator');
-      const aPaid = aRows.some(r => getRowDisbursementStatus(r) === ROW_DISBURSEMENT_STATUS.PAID);
-      const bPaid = bRows.some(r => getRowDisbursementStatus(r) === ROW_DISBURSEMENT_STATUS.PAID);
-      if (aPaid && !bPaid) return -1;
-      if (!aPaid && bPaid) return 1;
-      if (aPaid && bPaid) {
-        const aTime = a.paid_at ? new Date(a.paid_at).getTime() : 0;
-        const bTime = b.paid_at ? new Date(b.paid_at).getTime() : 0;
-        if (isNaN(aTime) && isNaN(bTime)) return 0;
-        if (isNaN(aTime)) return 1;
-        if (isNaN(bTime)) return -1;
-        return bTime - aTime;
+  if (STATE.filters.receipts.sortByPaymentStatusPaidAt) {
+    // Only the receipt-level payment transition timestamp participates. Keep the
+    // server's deterministic default order for equal, missing, or invalid timestamps.
+    const indexed = filtered.map((record, index) => ({
+      record,
+      index,
+      paidAt: _getReceiptPaymentStatusPaidAtTimestamp(record),
+    }));
+    indexed.sort((a, b) => {
+      if (a.paidAt === null && b.paidAt !== null) return 1;
+      if (a.paidAt !== null && b.paidAt === null) return -1;
+      if (a.paidAt !== null && b.paidAt !== null && a.paidAt !== b.paidAt) {
+        return b.paidAt - a.paidAt;
       }
-      return (b.created_at || 0) - (a.created_at || 0);
+      return a.index - b.index;
     });
+    indexed.forEach((entry, index) => { sorted[index] = entry.record; });
   } else {
     sorted.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
   }
@@ -1974,6 +2007,10 @@ async function updateReceiptPaymentStatus(receiptId, nextPaymentStatus, selectEl
     record.payment_status = apiRes?.payment_status
       ? validateReceiptPaymentStatus(apiRes.payment_status)
       : canonicalPaymentStatus;
+    const savedReceipt = apiRes?.receipt;
+    if (savedReceipt && Object.prototype.hasOwnProperty.call(savedReceipt, 'payment_status_paid_at')) {
+      record.payment_status_paid_at = savedReceipt.payment_status_paid_at;
+    }
     record.rows = normalizedRows;
 
     renderAll();
@@ -2162,9 +2199,9 @@ function bindPageEvents() {
       return;
     }
 
-    if (event.target.closest('[data-action="sort-by-payout-date"]')) {
-      STATE.filters.receipts.sortByPayoutDate = !STATE.filters.receipts.sortByPayoutDate;
-      _updateSortButtonStyle();
+    if (event.target.closest('[data-action="sort-by-payment-status-paid-at"]')) {
+      STATE.filters.receipts.sortByPaymentStatusPaidAt = !STATE.filters.receipts.sortByPaymentStatusPaidAt;
+      _updatePaymentStatusPaidAtSortButtonStyle();
       renderAll();
       return;
     }

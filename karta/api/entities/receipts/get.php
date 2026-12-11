@@ -12,4 +12,4 @@ try {
     if ($record['username'] !== $authUser['username']) jsonError('غير مسموح', 403);
     decodeRowsField($record);
     jsonSuccess($record);
-} catch (PDOException $e) { error_log('[RECEIPT GET] ' . $e->getMessage()); jsonError('خطأ في الخادم', 500); }
+} catch (Throwable $e) { error_log('[RECEIPT GET] ' . $e->getMessage()); jsonError('خطأ في الخادم', 500); }

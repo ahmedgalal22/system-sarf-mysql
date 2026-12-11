@@ -616,7 +616,7 @@ test('2. Offices Page — Preset local dates in Africa/Cairo, server-side office
   assert.ok(officeSummaryPhp.includes('checkdate('), 'stats/office-summary.php must validate calendar dates via checkdate()');
 });
 
-test('3. All Forms Page (جميع النماذج) — On-screen summary cards and bulk-PDF summary match (إجمالي المدفوع | عدد الكارتات | إجمالي الصرف)', async () => {
+test('3. All Forms Page (جميع النماذج) — UI adds a form count; bulk PDF retains its three existing metrics', async () => {
   mockReceipts = [
     {
       id: 'rec-1',
@@ -668,9 +668,11 @@ test('3. All Forms Page (جميع النماذج) — On-screen summary cards an
   assert.ok(!summaryContainer.innerHTML.includes('إجمالي الصافي الكلي'), 'إجمالي الصافي الكلي must be removed from summary area');
   assert.ok(!summaryContainer.innerHTML.includes('إجمالي الصرف الكلي'), 'إجمالي الصرف الكلي must not appear in summary area');
   assert.ok(summaryContainer.innerHTML.includes('عدد الكارتات'), 'عدد الكارتات must remain in summary area');
+  assert.ok(summaryContainer.innerHTML.includes('عدد النماذج'), 'the UI must include the forms count');
   assert.ok(summaryContainer.innerHTML.includes('إجمالي الصرف'), 'إجمالي الصرف must remain in summary area');
 
-  // Trigger bulk-PDF export ([data-action="print-filtered"]) and verify _buildReceiptsBulkSummary matches the 3-card UI
+  // The UI-only forms metric must not alter the established three-item bulk-PDF summary.
+  // Trigger bulk-PDF export ([data-action="print-filtered"]).
   printedDocuments.length = 0;
   const allReceiptsPageEl = elementsById.get('allReceiptsPage');
   await allReceiptsPageEl.trigger('click', {
@@ -691,6 +693,7 @@ test('3. All Forms Page (جميع النماذج) — On-screen summary cards an
   assert.ok(bulkSummaryTableHtml.includes('إجمالي المدفوع'), 'Bulk PDF summary table must include إجمالي المدفوع');
   assert.ok(bulkSummaryTableHtml.includes('عدد الكارتات'), 'Bulk PDF summary table must include عدد الكارتات');
   assert.ok(bulkSummaryTableHtml.includes('إجمالي الصرف'), 'Bulk PDF summary table must include إجمالي الصرف');
+  assert.ok(!bulkSummaryTableHtml.includes('عدد النماذج'), 'the new UI-only form count does not change bulk-PDF output');
   assert.ok(bulkSummaryTableHtml.includes('>6000.00<'), 'Bulk PDF summary table must render canonical paid in cents formatted as 6000.00');
   assert.ok(bulkSummaryTableHtml.includes('>2<'), 'Bulk PDF summary table must render deduplicated karta count 2');
   assert.ok(bulkSummaryTableHtml.includes('>150.00<'), 'Bulk PDF summary table must render total sarf 150.00');

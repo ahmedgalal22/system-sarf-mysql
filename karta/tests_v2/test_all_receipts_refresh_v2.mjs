@@ -45,6 +45,8 @@ async function mountScreen(t, filters = {}, slots = ['owner', 'company']) {
   });
   const quickRange = days => fire('click', '[data-range]', { dataset: { range: 'receipts', days: days?.toString() } });
   const clearDates = () => fire('click', '[data-action]', { dataset: { action: 'clear-receipt-dates' } });
+  const sortByPaymentStatusPaidAt = () => fire('click', '[data-action="sort-by-payment-status-paid-at"]',
+    { dataset: { action: 'sort-by-payment-status-paid-at' } });
   globalThis.document = { getElementById: id => elements.get(id) ?? null,
     addEventListener() {}, removeEventListener() {}, createElement: element, querySelector() { return null; } };
   globalThis.window = Object.assign(new EventTarget(), { __APP_CONTEXT__: { username: 'admin' } });
@@ -62,7 +64,9 @@ async function mountScreen(t, filters = {}, slots = ['owner', 'company']) {
     peak = Math.max(peak, ++active);
     return new Promise((resolve, reject) => {
       reads.push({ mode, params: structuredClone(params), passive: options.passive === true,
-        reply(data, opts = {}) { resolve(mode === 'list' ? data : { data, meta: { options: opts } }); },
+        reply(data, opts = {}, summary = undefined) {
+          resolve(mode === 'list' ? data : { data, meta: { options: opts, ...(summary ? { summary } : {}) } });
+        },
         fail(err = new Error('receipt read failed')) { reject(err); } });
     }).finally(() => { active--; });
   }
@@ -90,7 +94,8 @@ async function mountScreen(t, filters = {}, slots = ['owner', 'company']) {
   const change = (passive = false, type = 'receipts:changed') =>
     window.dispatchEvent(new CustomEvent(type, { detail: { passive } }));
   const refresh = () => screen.refreshAllReceiptsPage(f.owner.length || f.number.length ? 'search' : 'list');
-  return { ...screen, initial, refresh, quickRange, clearDates, inputDate, change, cards, f, page, reads, controls, bulkButtons,
+  return { ...screen, initial, refresh, quickRange, clearDates, sortByPaymentStatusPaidAt, inputDate, change, cards,
+    f, page, reads, controls, bulkButtons, ReceiptRepository,
     clickBulk: button => fire('click', '[data-action]', button) };
 }
 
@@ -102,8 +107,79 @@ async function openScreen(t, filters) {
   return s;
 }
 
+test('payment timestamp sort uses only payment_status_paid_at and preserves filters/default order', async t => {
+  const s = await openScreen(t, { owner: [owner], company: [office] });
+  const records = [
+    { ...receipt(10), created_at: 70, payment_status: 'unpaid',
+      payment_status_paid_at: '2026-05-10 12:00:00.000', paid_at: '2026-05-31 23:59:59.000',
+      rows: [{ office, kartano: 'K10', disbursement_status: 'paid' }] },
+    { ...receipt(7), created_at: 10, payment_status: 'unpaid',
+      payment_status_paid_at: '2026-05-20 12:00:00.000', paid_at: '2000-01-01 00:00:00.000',
+      rows: [{ office, kartano: 'K7', disbursement_status: 'unpaid' }] },
+    { ...receipt(9), created_at: 50, payment_status: 'paid',
+      payment_status_paid_at: '2026-05-15 12:00:00.000', paid_at: null,
+      rows: [{ office, kartano: 'K9', disbursement_status: 'unpaid' }] },
+    { ...receipt(3), created_at: 60, payment_status: 'unpaid',
+      payment_status_paid_at: '2026-05-15 12:00:00.000', paid_at: '2026-05-01 00:00:00.000',
+      rows: [{ office, kartano: 'K3', disbursement_status: 'paid' }] },
+    { ...receipt(11), created_at: 40, payment_status: 'paid', payment_status_paid_at: null,
+      paid_at: '2026-05-30 00:00:00.000', rows: [{ office, kartano: 'K11', disbursement_status: 'paid' }] },
+    { ...receipt(12), created_at: 30, payment_status: 'unpaid', payment_status_paid_at: '2026-02-30 00:00:00.000',
+      paid_at: null, rows: [{ office, kartano: 'K12', disbursement_status: 'unpaid' }] },
+    { ...receipt(2), created_at: 20, payment_status: 'paid', payment_status_paid_at: undefined,
+      paid_at: '2026-05-29 00:00:00.000', rows: [{ office, kartano: 'K2', disbursement_status: 'unpaid' }] },
+  ];
+  s.STATE.receipts = records;
+  s.renderAll();
+
+  assert.match(s.page.innerHTML, /data-action="sort-by-payment-status-paid-at"[^>]*>📅 تنظيم المدفوعات<\/button>/);
+  assert.doesNotMatch(s.page.innerHTML, /sort-by-payout-date|تنظيم الصرف/);
+  assert.deepEqual(s.cards(), [10, 3, 9, 11, 12, 2, 7], 'disabled mode keeps created_at DESC');
+
+  s.sortByPaymentStatusPaidAt();
+  assert.equal(s.f.sortByPaymentStatusPaidAt, true);
+  assert.deepEqual(s.cards(), [7, 9, 3, 10, 11, 12, 2],
+    'valid payment timestamps lead newest-first; timestamp ties and missing values retain incoming order');
+  assert.deepEqual([s.f.owner, s.f.company, s.f.from, s.f.to], [[owner], [office], mayRange.from, mayRange.to]);
+  assert.equal(s.reads.length, 0, 'local sorting does not issue another read');
+
+  s.sortByPaymentStatusPaidAt();
+  assert.equal(s.f.sortByPaymentStatusPaidAt, false);
+  assert.deepEqual(s.cards(), [10, 3, 9, 11, 12, 2, 7], 'toggling off restores the normal default ordering');
+  assert.deepEqual([s.f.owner, s.f.company, s.f.from, s.f.to], [[owner], [office], mayRange.from, mayRange.to]);
+  assert.equal(s.reads.length, 0, 'disabling local sorting also avoids another read');
+});
+
+test('receipt payment update applies the server timestamp and preserves the field when omitted', async t => {
+  const s = await openScreen(t);
+  const record = s.STATE.receipts[0];
+  const paidAt = '2026-05-15 09:08:07.006';
+  const dispatch = window.dispatchEvent.bind(window);
+  window.dispatchEvent = event => event.type === 'treasury:changed' ? true : dispatch(event);
+  t.mock.method(s.ReceiptRepository, 'updateReceiptPaymentStatus', async (_id, status) => ({
+    payment_status: status,
+    receipt: status === 'paid'
+      ? { payment_status: status, payment_status_paid_at: paidAt, rows: record.rows }
+      : { payment_status: status, payment_status_paid_at: null, rows: record.rows },
+  }));
+
+  await s.updateReceiptPaymentStatus(1, 'paid');
+  assert.equal(record.payment_status_paid_at, paidAt, 'receipt card state uses the canonical server timestamp');
+  await s.updateReceiptPaymentStatus(1, 'unpaid');
+  assert.equal(record.payment_status_paid_at, null, 'a returned null clears the timestamp on unpay');
+
+  const retained = '2025-01-02 03:04:05.678';
+  record.payment_status_paid_at = retained;
+  s.ReceiptRepository.updateReceiptPaymentStatus.mock.mockImplementation(async (_id, status) => ({
+    payment_status: status,
+    receipt: { payment_status: status, rows: record.rows },
+  }));
+  await s.updateReceiptPaymentStatus(1, 'paid');
+  assert.equal(record.payment_status_paid_at, retained, 'a response without the new field does not erase existing data');
+});
+
 test('direct list: a passive burst yields one current-range read; obsolete rows cannot prune the office or change sorting', async t => {
-  const s = await openScreen(t, { company: [office], sortByPayoutDate: true });
+  const s = await openScreen(t, { company: [office], sortByPaymentStatusPaidAt: true });
   s.refresh();
   assert.equal(s.reads[0].mode, 'list');
   s.change(true);
@@ -124,9 +200,10 @@ test('direct list: a passive burst yields one current-range read; obsolete rows 
   assert.deepEqual(next.params, { from_date: '2026-05-10', to_date: '2026-05-31' });
   next.reply(Array.from({ length: 101 }, (_, i) => receipt(i + 1)));
   await drain();
-  assert.equal(s.f.sortByPayoutDate, true);
+  assert.equal(s.f.sortByPaymentStatusPaidAt, true);
   assert.deepEqual(s.f.company, [office]);
-  assert.deepEqual(s.cards(), Array.from({ length: 101 }, (_, i) => 101 - i));
+  assert.deepEqual(s.cards(), Array.from({ length: 101 }, (_, i) => i + 1),
+    'missing timestamps preserve the response order as the stable fallback');
   assert.equal(s.reads.length, 2);
 });
 
@@ -263,13 +340,13 @@ function clockAtMay15(t) {
 
 test('clear dates uses the automatic debounce and preserves other filters', async t => {
   const clock = clockAtMay15(t);
-  const s = await openScreen(t, { owner: [owner], number: ['1'], company: [office], sortByPayoutDate: true });
+  const s = await openScreen(t, { owner: [owner], number: ['1'], company: [office], sortByPaymentStatusPaidAt: true });
   assert.match(s.page.innerHTML, /data-action="clear-receipt-dates"[^>]*>مسح<\/button>/);
   s.clearDates();
   assert.deepEqual([s.f.from, s.f.to], ['', '']);
   assert.equal(s.page.querySelector(dateSelector('from')).value, '');
   assert.equal(s.page.querySelector(dateSelector('to')).value, '');
-  assert.deepEqual([s.f.owner, s.f.number, s.f.company, s.f.sortByPayoutDate], [[owner], ['1'], [office], true]);
+  assert.deepEqual([s.f.owner, s.f.number, s.f.company, s.f.sortByPaymentStatusPaidAt], [[owner], ['1'], [office], true]);
   clock.tick(399); await drain();
   assert.equal(s.reads.length, 0);
   clock.tick(1); await drain();
@@ -280,8 +357,8 @@ test('clear dates uses the automatic debounce and preserves other filters', asyn
   s.reads[0].reply([old, receipt(2), receipt(3, 'Other owner')]);
   await drain();
   assert.deepEqual(s.cards(), [1]);
-  assert.deepEqual(summaryValues(), ['123.45', '1', '0.00']);
-  assert.deepEqual([s.f.owner, s.f.number, s.f.company, s.f.sortByPayoutDate], [[owner], ['1'], [office], true]);
+  assert.deepEqual(summaryValues(), ['123.45', '1', '1', '0.00']);
+  assert.deepEqual([s.f.owner, s.f.number, s.f.company, s.f.sortByPaymentStatusPaidAt], [[owner], ['1'], [office], true]);
   s.clearDates();
   clock.tick(400); await drain();
   assert.equal(s.reads.length, 1, 'clearing already empty dates does not initiate a read');
@@ -789,10 +866,55 @@ function selectOption(key, query, value) {
   return choices;
 }
 
+function summaryLabels() {
+  const html = document.getElementById('receiptsSummaryContainer').innerHTML;
+  return [...html.matchAll(/class="summary-card__label">([^<]+)</g)].map(m => m[1]);
+}
+
 function summaryValues() {
   const html = document.getElementById('receiptsSummaryContainer').innerHTML;
   return [...html.matchAll(/class="summary-card__value">([^<]+)</g)].map(m => m[1]);
 }
+
+test('form summary counts distinct receipt records rather than their karta rows', async t => {
+  const s = await openScreen(t);
+  const firstForm = { ...receipt(42), rows: [
+    { kartano: '101' }, { _type: 'separator' }, { kartano: '102' },
+  ] };
+  const duplicateForm = { ...firstForm, id: '42', rows: [{ kartano: 'duplicate' }] };
+  const secondForm = { ...receipt(43), rows: [{ kartano: '201' }] };
+  const sums = s.summarizeReceipts([firstForm, duplicateForm, secondForm]);
+
+  assert.deepEqual([sums.formCount, sums.count], [2, 3]);
+});
+
+test('form summary counts full matching receipt records alongside the existing server row summary', async t => {
+  const s = await mountScreen(t, { ...mayRange, owner: [owner] });
+  const forms = Array.from({ length: 53 }, (_, index) => ({
+    ...receipt(7 + index),
+    paid: index === 0 ? 1234 : 0,
+    rows: index === 0
+      ? [{ kartano: 'A', sarf: 2 }, { kartano: 'B', sarf: 4 }]
+      : [{ office, kartano: `K${index}`, sarf: 0 }],
+  }));
+  s.reads.shift().reply([forms[0]]);
+  await s.initial;
+  assert.deepEqual(summaryValues(), ['12.34', '2', '1', '6.00']);
+
+  const search = s.refreshAllReceiptsPage('search');
+  const read = s.reads.shift();
+  assert.equal(read.mode, 'search');
+  assert.deepEqual(read.params.client_name, [owner]);
+  assert.equal(read.params.limit, 0);
+  assert.equal(read.params.offset, 0);
+  read.reply(forms, { client_names: [owner], receipt_numbers: forms.map(record => record.receipt_number) }, {
+    net_due: 0, net_total: 0, paid: 1234, row_count: 54, weight: 0, noloon: 0, ohda: 0,
+  });
+  await search;
+  assert.equal(s.cards().length, 53, 'the unpaged search result remains the full summary input');
+  assert.deepEqual(summaryValues(), ['12.34', '54', '53', '6.00'],
+    'the form metric uses all matching records, not the karta count or a new API field');
+});
 
 test('fresh fields and list are unbounded; clearing a preset reveals old Ahmed to customer and receipt-number searches', async t => {
   const clock = clockAtMay15(t);
@@ -817,33 +939,39 @@ test('fresh fields and list are unbounded; clearing a preset reveals old Ahmed t
   await s.initial;
   assert.equal(s.cards().length, 53);
   assert.ok(s.cards().includes(old.id), 'all loaded records are displayed');
-  assert.deepEqual(summaryValues(), ['123.45', '54', '3.75']);
+  assert.deepEqual(summaryLabels(), ['💰 إجمالي المدفوع', '🗂️ عدد الكارتات', '📝 عدد النماذج', '💵 إجمالي الصرف']);
+  assert.deepEqual(summaryValues(), ['123.45', '54', '53', '3.75']);
 
   s.quickRange(7);
   assertList(s.reads[0], '2026-05-09', '2026-05-15');
   s.reads.shift().reply(recent);
   await drain();
+  assert.deepEqual(summaryValues(), ['0.00', '51', '51', '0.00']);
   s.inputDate('from', ''); s.inputDate('to', '');
   clock.tick(400); await drain();
   replyAll(); await drain();
   selectOption('owner', 'أحم', customer);
   replyAll(); await drain();
   assert.deepEqual(s.cards(), [2, 1]);
+  assert.deepEqual(summaryValues(), ['123.45', '3', '2', '3.75']);
   selectOption('number', '001', '001');
   replyAll(); await drain();
   assert.deepEqual(s.cards(), [1]);
-  assert.deepEqual(summaryValues(), ['123.45', '2', '3.75']);
+  assert.deepEqual(summaryValues(), ['123.45', '2', '1', '3.75']);
 
   selectOption('company', 'طنطا', selectedOffice); // only one row in the selected receipt
   assert.deepEqual(s.cards(), [1]);
-  assert.deepEqual(summaryValues(), ['123.45', '1', '1.25']);
+  assert.deepEqual(summaryValues(), ['123.45', '1', '1', '1.25']);
   const out = captureBulkOutput(t, s);
   out.clickBoth(true);
   assert.equal((out.pdf[0].match(/<section class="print-card">/g) || []).length, 1);
   assert.ok(out.pdf[0].includes(customer));
   assert.match(out.pdf[0], /OLD-A/); assert.doesNotMatch(out.pdf[0], /OLD-B|Other/);
   const printSummary = out.pdf[0].split('</table>', 1)[0];
-  for (const value of summaryValues()) assert.ok(printSummary.includes(`>${value}<`));
+  assert.doesNotMatch(printSummary, /عدد النماذج/, 'the UI-only indicator does not change the existing print summary');
+  for (const value of [summaryValues()[0], summaryValues()[1], summaryValues()[3]]) {
+    assert.ok(printSummary.includes(`>${value}<`));
+  }
   assert.deepEqual(out.excel[0].map(row => [row['صاحب المركبة'], row['رقم الكارتة'], row['الصرف']]), [[customer, 'OLD-A', 1.25]]);
 
   s.inputDate('from', old.receipt_date); s.inputDate('to', old.receipt_date);
@@ -852,7 +980,7 @@ test('fresh fields and list are unbounded; clearing a preset reveals old Ahmed t
   s.reads.shift().reply([old], { client_names: [customer], receipt_numbers: ['001'], company_names: [selectedOffice, office] });
   await drain();
   assert.deepEqual(s.cards(), [1], 'both explicit boundaries are inclusive');
-  assert.deepEqual(summaryValues(), ['123.45', '1', '1.25']);
+  assert.deepEqual(summaryValues(), ['123.45', '1', '1', '1.25']);
 });
 
 for (const [label, row, option] of [
@@ -909,6 +1037,7 @@ test('each bound is inclusive and independently removable; an inverted range is 
     await drain();
     assert.deepEqual(s.cards(), ids);
     assert.equal(summaryValues()[1], String(ids.length));
+    assert.equal(summaryValues()[2], String(ids.length), 'form count follows the same inclusive date range');
   }
 });
 
@@ -957,7 +1086,7 @@ test('bulk output waits for the completed range across debounce, an obsolete rea
   s.inputDate('from', '2026-05-20');
   s.renderAll(); // a local redraw during debounce must not mix the new range with the old data
   assert.deepEqual(s.cards(), [1]);
-  assert.deepEqual(summaryValues(), ['0.00', '1', '0.00']);
+  assert.deepEqual(summaryValues(), ['0.00', '1', '1', '0.00']);
   s.inputDate('from', ''); s.inputDate('to', '');
   clock.tick(399); await drain();
   assert.equal(s.reads.length, 0);
@@ -981,7 +1110,7 @@ test('bulk output waits for the completed range across debounce, an obsolete rea
   s.reads[2].reply([...recent, old]); await retry;
   assert.equal(s.cards().length, 51);
   assert.ok(s.cards().includes(old.id));
-  assert.deepEqual(summaryValues(), ['1.00', '51', '7.50']);
+  assert.deepEqual(summaryValues(), ['1.00', '51', '51', '7.50']);
   assert.equal(out.pdf.length + out.excel.length, 0, 'blocked clicks were not queued for replay');
   out.clickBoth(true);
   assert.equal((out.pdf[0].match(/<section class="print-card">/g) || []).length, 51);

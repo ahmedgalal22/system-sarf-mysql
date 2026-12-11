@@ -84,6 +84,7 @@ try {
     ];
 
     $repo = new ReceiptRepository(getDB());
+    $repo->requirePaymentStatusPaidAtColumn();
     $result = $repo->search($authUser['username'], $params);
 
     // ── Build response ───────────────────────────────────────────────────
@@ -107,7 +108,7 @@ try {
 
     jsonSuccess($records, 'OK', 200, $meta);
 
-} catch (PDOException $e) {
+} catch (Throwable $e) {
     error_log('[RECEIPTS SEARCH] ' . $e->getMessage());
     jsonError('خطأ في الخادم', 500);
 }
