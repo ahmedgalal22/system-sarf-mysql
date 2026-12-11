@@ -1119,7 +1119,7 @@ function renderTotals() {
               <div style="font-size:18px;font-weight:bold;margin:0;" id="netDueAmount">0.00</div>
             </td>
             <td class="totals-cell" style="background:#d97706;color:white;border:1px solid #e5e7eb;padding:8px;text-align:center;">
-              <div style="font-size:10px;opacity:.9;margin:0 0 4px 0;">هنا</div>
+              <div style="font-size:10px;opacity:.9;margin:0 0 4px 0;">تم خصمه</div>
               <input type="number" id="henaAmount" value="" step="any"
                 style="width:100%;background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.4);border-radius:6px;padding:3px 6px;font-size:15px;font-weight:bold;color:white;text-align:center;box-sizing:border-box;">
             </td>
@@ -2983,7 +2983,7 @@ function printReceipt() {
             <th style="background:#fff;color:#000;padding:5px 8px;border:1.5px solid #000;text-align:center;font-size:8pt;font-weight:700;">الإجمالي</th>
             ${showGeneralAdd ? '<th style="background:#fff;color:#000;padding:5px 8px;border:1.5px solid #000;text-align:center;font-size:8pt;font-weight:700;">إضافة عام</th>' : ''}
             <th style="background:#fff;color:#000;padding:5px 8px;border:1.5px solid #000;text-align:center;font-size:8pt;font-weight:700;">الصافي المستحق</th>
-            ${showHena ? '<th style="background:#fff;color:#000;padding:5px 8px;border:1.5px solid #000;text-align:center;font-size:8pt;font-weight:700;">هنا</th>' : ''}
+            ${showHena ? '<th style="background:#fff;color:#000;padding:5px 8px;border:1.5px solid #000;text-align:center;font-size:8pt;font-weight:700;">تم خصمه</th>' : ''}
             <th style="background:#fff;color:#000;padding:5px 8px;border:1.5px solid #000;text-align:center;font-size:8pt;font-weight:700;">رصيد العميل</th>
             <th style="background:#fff;color:#000;padding:5px 8px;border:1.5px solid #000;text-align:center;font-size:8pt;font-weight:700;">المدفوع</th>
           </tr>

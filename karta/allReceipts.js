@@ -884,7 +884,7 @@ function buildReceiptCardHtml(record, opts = {}) {
         <div><span>الإجمالي</span><strong>${Money.fmtCents(record.total)}</strong></div>
         <div><span>اضافة عام</span><strong>${Money.fmtCents(record.general_add)}</strong></div>
         <div><span>الصافي المستحق</span><strong>${Money.fmtCents(record.net_due)}</strong></div>
-        <div><span>هنا</span><strong>${esc(_formatHenaDisplay(record))}</strong></div>
+        <div><span>تم خصمه</span><strong>${esc(_formatHenaDisplay(record))}</strong></div>
        <div><span>رصيد العميل</span><strong>${Money.fmtCents((record.net_total ?? 0) - (record.paid ?? 0))}</strong></div>
         <div><span>الصافي الكلي</span><strong>${Money.fmtCents(record.net_total)}</strong></div>
         <div><span>المدفوع</span><strong>${Money.fmtCents(record.paid)}</strong></div>
@@ -1274,7 +1274,7 @@ function buildReceiptPrintBlock(record) {
         <span>الإجمالي: <strong>${Money.fmtCents(record.total)}</strong></span>
         ${showGeneralAdd ? `<span>إضافة عام: <strong>${Money.fmtCents(record.general_add)}</strong></span>` : ''}
         <span>الصافي المستحق: <strong>${Money.fmtCents(record.net_due)}</strong></span>
-        ${showHena ? `<span>هنا: <strong>${esc(_formatHenaDisplay(record))}</strong></span>` : ''}
+        ${showHena ? `<span>تم خصمه: <strong>${esc(_formatHenaDisplay(record))}</strong></span>` : ''}
         <span>رصيد العميل: <strong>${Money.fmtCents((record.net_total ?? 0) - (record.paid ?? 0))}</strong></span>
         <span>المدفوع: <strong>${Money.fmtCents(record.paid)}</strong></span>
       </div>
@@ -1541,7 +1541,7 @@ function _receiptPrintBuildTotalsRow(record, kartaCount) {
           ${th('الإجمالي')}
           ${showGeneralAdd ? th('إضافة عام') : ''}
           ${th('الصافي المستحق')}
-          ${showHena ? th('هنا') : ''}
+          ${showHena ? th('تم خصمه') : ''}
           ${th('رصيد العميل')}
           ${th('المدفوع')}
         </tr>

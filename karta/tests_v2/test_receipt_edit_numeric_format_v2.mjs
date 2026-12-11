@@ -416,7 +416,7 @@ test('4. End-to-end loadReceiptForEdit() prefills integer, decimal, and zero/emp
   assert.equal(elementsById.get('netTotalAmount').textContent, expectedTotals.net_total.toFixed(2));
 });
 
-test('5. Disbursement Form Totals Table includes manual field "هنا" after "الصافي المستحق", restores it on edit, and excludes it from financial formulas', async () => {
+test('5. Disbursement Form Totals Table includes manual field "تم خصمه" after "الصافي المستحق", restores it on edit, and excludes it from financial formulas', async () => {
   resetDom();
   const receiptPage = {
     id: 'receiptPage',
@@ -428,13 +428,13 @@ test('5. Disbursement Form Totals Table includes manual field "هنا" after "ا
   const { renderReceiptPage } = await import('../receipts.js');
   renderReceiptPage();
 
-  // Verify "هنا" appears immediately after "الصافي المستحق" in the totals table
+  // Verify "تم خصمه" appears immediately after "الصافي المستحق" in the totals table
   const netDueIdx = receiptPage.innerHTML.indexOf('الصافي المستحق');
-  const henaIdx = receiptPage.innerHTML.indexOf('>هنا<');
+  const henaIdx = receiptPage.innerHTML.indexOf('>تم خصمه<');
   const clientBalIdx = receiptPage.innerHTML.indexOf('رصيد العميل');
   assert.ok(netDueIdx > 0, 'الصافي المستحق must exist in totals table');
-  assert.ok(henaIdx > netDueIdx, 'خانة (هنا) must appear after الصافي المستحق');
-  assert.ok(clientBalIdx > henaIdx, 'خانة (هنا) must appear before رصيد العميل');
+  assert.ok(henaIdx > netDueIdx, 'خانة (تم خصمه) must appear after الصافي المستحق');
+  assert.ok(clientBalIdx > henaIdx, 'خانة (تم خصمه) must appear before رصيد العميل');
   assert.ok(receiptPage.innerHTML.includes('id="henaAmount"'), 'Input #henaAmount must be rendered');
 
   // Verify loadReceiptForEdit restores saved manual number into #henaAmount without affecting financial totals
@@ -471,13 +471,13 @@ test('5. Disbursement Form Totals Table includes manual field "هنا" after "ا
   };
 
   await loadReceiptForEdit(savedReceiptWithHena);
-  assert.equal(elementsById.get('henaAmount').value, '777.5', 'Saved manual value in "هنا" must be restored');
-  assert.equal(elementsById.get('totalAmount').textContent, '950.00', '"هنا" must not affect totalAmount');
-  assert.equal(elementsById.get('netDueAmount').textContent, '950.00', '"هنا" must not affect netDueAmount');
-  assert.equal(elementsById.get('netTotalAmount').textContent, '950.00', '"هنا" must not affect netTotalAmount');
+  assert.equal(elementsById.get('henaAmount').value, '777.5', 'Saved manual value in "تم خصمه" must be restored');
+  assert.equal(elementsById.get('totalAmount').textContent, '950.00', '"تم خصمه" must not affect totalAmount');
+  assert.equal(elementsById.get('netDueAmount').textContent, '950.00', '"تم خصمه" must not affect netDueAmount');
+  assert.equal(elementsById.get('netTotalAmount').textContent, '950.00', '"تم خصمه" must not affect netTotalAmount');
 });
 
-test('6. Printing Disbursement Form shows "إضافة عام" and "هنا" only when non-zero (positive or negative) and hides them when zero or empty', async () => {
+test('6. Printing Disbursement Form shows "إضافة عام" and "تم خصمه" only when non-zero (positive or negative) and hides them when zero or empty', async () => {
   resetDom();
   elementsById.set('receiptTable', { id: 'receiptTable' });
   elementsById.set('finalTotalsContainer', { id: 'finalTotalsContainer' });
@@ -491,7 +491,7 @@ test('6. Printing Disbursement Form shows "إضافة عام" and "هنا" only 
   printReceipt();
   assert.equal(printedDocs.length, 1);
   assert.ok(!printedDocs[0].includes('إضافة عام'), 'Zero إضافة عام must not appear in print');
-  assert.ok(!printedDocs[0].includes('>هنا<'), 'Zero هنا must not appear in print');
+  assert.ok(!printedDocs[0].includes('>تم خصمه<'), 'Zero تم خصمه must not appear in print');
   assert.ok(!printedDocs[0].includes('الصافي الكلي'), 'الصافي الكلي must not appear in printReceipt');
 
   // Case 2: Positive generalAdd ('125.5') and negative henaAmount ('-40') -> both must appear in print
@@ -502,8 +502,8 @@ test('6. Printing Disbursement Form shows "إضافة عام" and "هنا" only 
   assert.equal(printedDocs.length, 1);
   assert.ok(printedDocs[0].includes('إضافة عام'), 'Non-zero إضافة عام must appear in print');
   assert.ok(printedDocs[0].includes('125.5'), 'Positive إضافة عام value must appear in print');
-  assert.ok(printedDocs[0].includes('>هنا<'), 'Negative non-zero هنا must appear in print');
-  assert.ok(printedDocs[0].includes('-40'), 'Negative هنا value must appear in print');
+  assert.ok(printedDocs[0].includes('>تم خصمه<'), 'Negative non-zero تم خصمه must appear in print');
+  assert.ok(printedDocs[0].includes('-40'), 'Negative تم خصمه value must appear in print');
   assert.ok(!printedDocs[0].includes('الصافي الكلي'), 'الصافي الكلي must not appear in printReceipt even when other fields are shown');
 
   // Case 3: All Receipts page (printSingleReceipt) — zero values hidden, non-zero positive/negative shown
@@ -526,15 +526,15 @@ test('6. Printing Disbursement Form shows "إضافة عام" and "هنا" only 
   printSingleReceipt(baseRecord);
   assert.equal(printedDocs.length, 1);
   assert.ok(!printedDocs[0].includes('إضافة عام'), 'Zero general_add in printSingleReceipt must not appear in print');
-  assert.ok(!printedDocs[0].includes('>هنا<'), 'Zero shipping_number (هنا) in printSingleReceipt must not appear in print');
+  assert.ok(!printedDocs[0].includes('>تم خصمه<'), 'Zero shipping_number (تم خصمه) in printSingleReceipt must not appear in print');
   assert.ok(!printedDocs[0].includes('الصافي الكلي'), 'الصافي الكلي must not appear in printSingleReceipt');
 
   printedDocs.length = 0;
   printSingleReceipt({ ...baseRecord, general_add: -2500, shipping_number: '350' });
   assert.equal(printedDocs.length, 1);
   assert.ok(printedDocs[0].includes('إضافة عام'), 'Negative non-zero general_add in printSingleReceipt must appear in print');
-  assert.ok(printedDocs[0].includes('>هنا<'), 'Positive non-zero shipping_number (هنا) in printSingleReceipt must appear in print');
-  assert.ok(printedDocs[0].includes('350'), 'Positive shipping_number (هنا) value must appear in printSingleReceipt');
+  assert.ok(printedDocs[0].includes('>تم خصمه<'), 'Positive non-zero shipping_number (تم خصمه) in printSingleReceipt must appear in print');
+  assert.ok(printedDocs[0].includes('350'), 'Positive shipping_number (تم خصمه) value must appear in printSingleReceipt');
   assert.ok(!printedDocs[0].includes('الصافي الكلي'), 'الصافي الكلي must not appear in printSingleReceipt');
 });
 
