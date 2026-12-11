@@ -32,6 +32,16 @@ import { calculateRowOfficeDeduction, calculateWeightTotal } from './services/fi
 const PAGE_ID = 'allReceiptsPage';
 const SHORT_DATE_FMT = new Intl.DateTimeFormat('ar-EG', { dateStyle: 'medium' });
 const TIME_FMT = new Intl.DateTimeFormat('ar-EG', { timeStyle: 'short' });
+const PAYMENT_STATUS_PAID_AT_WALL_TIME_FMT = new Intl.DateTimeFormat('ar-EG', {
+  dateStyle: 'medium',
+  timeStyle: 'medium',
+  timeZone: 'UTC',
+});
+const PAYMENT_STATUS_PAID_AT_ZONED_FMT = new Intl.DateTimeFormat('ar-EG', {
+  dateStyle: 'medium',
+  timeStyle: 'medium',
+  timeZone: DateUtils.TIMEZONE,
+});
 
 let _filterDebounceTimer = null;
 
@@ -818,6 +828,13 @@ function buildReceiptCardHtml(record, opts = {}) {
   const payBorder = isReceiptPaid ? '#059669' : '#dc2626';
   const payBg = isReceiptPaid ? '#ecfdf5' : '#fef2f2';
   const payFg = isReceiptPaid ? '#065f46' : '#991b1b';
+  const paymentStatusPaidAtRaw = typeof record.payment_status_paid_at === 'string'
+    ? record.payment_status_paid_at.trim()
+    : '';
+  const paymentStatusPaidAt = _formatReceiptPaymentStatusPaidAt(paymentStatusPaidAtRaw);
+  const paymentStatusPaidAtHtml = paymentStatusPaidAt === null
+    ? ''
+    : `<span style="margin:0 8px;color:#cbd5e1;">|</span><span>توقيت تأكيد الدفع: <time data-payment-status-paid-at="${esc(paymentStatusPaidAtRaw)}" datetime="${esc(paymentStatusPaidAtRaw.replace(' ', 'T'))}">${esc(paymentStatusPaidAt)}</time></span>`;
 
   const paymentStatusControlHtml = readOnly
     ? `<div class="row-status-control no-print" data-receipt-payment-bar="${esc(record.id)}" style="display:inline-flex;align-items:center;gap:4px;"><span style="font-size:0.75rem;font-weight:600;color:#64748b;">حالة الدفع:</span><span class="row-status-badge" data-receipt-payment-status="${esc(receiptPaymentStatus)}" style="background:${payBorder};color:#fff;padding:2px 8px;border-radius:999px;font-size:0.75rem;font-weight:700;">${esc(getReceiptPaymentStatusLabel(receiptPaymentStatus))}</span></div>`
@@ -859,6 +876,7 @@ function buildReceiptCardHtml(record, opts = {}) {
             <span>صاحب المركبة: ${esc(record.client_name || '—')}</span>
             <span style="margin:0 8px;color:#cbd5e1;">|</span>
             <span>إذن الصرف: ${esc(record.receipt_number || '—')}</span>
+            ${paymentStatusPaidAtHtml}
             ${record.paid_at ? `<span style="margin:0 8px;color:#cbd5e1;">|</span><span>تاريخ الصرف: ${esc(record.paid_at.split('T')[0])}</span>` : ''}
           </p>
         </div>
@@ -894,6 +912,16 @@ function buildReceiptCardHtml(record, opts = {}) {
   `;
 }
 
+function _getReceiptCreatedAtTimestamp(record) {
+  const raw = record?.created_at;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+
+  const value = raw.trim();
+  const timestamp = /^-?\d+(?:\.\d+)?$/.test(value) ? Number(value) : Date.parse(value);
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
 function _getReceiptPaymentStatusPaidAtTimestamp(record) {
   const raw = record?.payment_status_paid_at;
   if (typeof raw !== 'string' || raw.trim() === '') return null;
@@ -921,6 +949,20 @@ function _getReceiptPaymentStatusPaidAtTimestamp(record) {
     return date.getTime() - offset * 60_000;
   }
   return date.getTime();
+}
+
+function _formatReceiptPaymentStatusPaidAt(raw) {
+  if (typeof raw !== 'string') return null;
+  const timestamp = _getReceiptPaymentStatusPaidAtTimestamp({ payment_status_paid_at: raw });
+  if (timestamp === null) return null;
+
+  // A MySQL DATETIME has no timezone; preserve its stored Cairo wall-clock value.
+  // Only values carrying an explicit offset or Z are instants to convert to Cairo.
+  const hasExplicitZone = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(raw.trim());
+  const formatter = hasExplicitZone
+    ? PAYMENT_STATUS_PAID_AT_ZONED_FMT
+    : PAYMENT_STATUS_PAID_AT_WALL_TIME_FMT;
+  return formatter.format(new Date(timestamp));
 }
 
 function renderReceiptList(_preFiltered) {
@@ -964,7 +1006,20 @@ function renderReceiptList(_preFiltered) {
     });
     indexed.forEach((entry, index) => { sorted[index] = entry.record; });
   } else {
-    sorted.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+    const indexed = filtered.map((record, index) => ({
+      record,
+      index,
+      createdAt: _getReceiptCreatedAtTimestamp(record),
+    }));
+    indexed.sort((a, b) => {
+      if (a.createdAt === null && b.createdAt !== null) return 1;
+      if (a.createdAt !== null && b.createdAt === null) return -1;
+      if (a.createdAt !== null && b.createdAt !== null && a.createdAt !== b.createdAt) {
+        return b.createdAt - a.createdAt;
+      }
+      return a.index - b.index;
+    });
+    indexed.forEach((entry, index) => { sorted[index] = entry.record; });
   }
 
   container.innerHTML = sorted

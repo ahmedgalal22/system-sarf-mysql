@@ -47,6 +47,8 @@ async function mountScreen(t, filters = {}, slots = ['owner', 'company']) {
   const clearDates = () => fire('click', '[data-action]', { dataset: { action: 'clear-receipt-dates' } });
   const sortByPaymentStatusPaidAt = () => fire('click', '[data-action="sort-by-payment-status-paid-at"]',
     { dataset: { action: 'sort-by-payment-status-paid-at' } });
+  const filterPaymentStatus = paymentStatus => fire('click', '[data-action="payment-status-filter"]',
+    { dataset: { paymentStatus } });
   globalThis.document = { getElementById: id => elements.get(id) ?? null,
     addEventListener() {}, removeEventListener() {}, createElement: element, querySelector() { return null; } };
   globalThis.window = Object.assign(new EventTarget(), { __APP_CONTEXT__: { username: 'admin' } });
@@ -94,7 +96,7 @@ async function mountScreen(t, filters = {}, slots = ['owner', 'company']) {
   const change = (passive = false, type = 'receipts:changed') =>
     window.dispatchEvent(new CustomEvent(type, { detail: { passive } }));
   const refresh = () => screen.refreshAllReceiptsPage(f.owner.length || f.number.length ? 'search' : 'list');
-  return { ...screen, initial, refresh, quickRange, clearDates, sortByPaymentStatusPaidAt, inputDate, change, cards,
+  return { ...screen, initial, refresh, quickRange, clearDates, sortByPaymentStatusPaidAt, filterPaymentStatus, inputDate, change, cards,
     f, page, reads, controls, bulkButtons, ReceiptRepository,
     clickBulk: button => fire('click', '[data-action]', button) };
 }
@@ -140,6 +142,7 @@ test('payment timestamp sort uses only payment_status_paid_at and preserves filt
   assert.equal(s.f.sortByPaymentStatusPaidAt, true);
   assert.deepEqual(s.cards(), [7, 9, 3, 10, 11, 12, 2],
     'valid payment timestamps lead newest-first; timestamp ties and missing values retain incoming order');
+  assert.deepEqual(s.STATE.receipts, records, 'sorting must not mutate the source receipt array');
   assert.deepEqual([s.f.owner, s.f.company, s.f.from, s.f.to], [[owner], [office], mayRange.from, mayRange.to]);
   assert.equal(s.reads.length, 0, 'local sorting does not issue another read');
 
@@ -147,7 +150,77 @@ test('payment timestamp sort uses only payment_status_paid_at and preserves filt
   assert.equal(s.f.sortByPaymentStatusPaidAt, false);
   assert.deepEqual(s.cards(), [10, 3, 9, 11, 12, 2, 7], 'toggling off restores the normal default ordering');
   assert.deepEqual([s.f.owner, s.f.company, s.f.from, s.f.to], [[owner], [office], mayRange.from, mayRange.to]);
+  assert.deepEqual(s.STATE.receipts, records, 'restoring default order must not mutate the source receipt array');
   assert.equal(s.reads.length, 0, 'disabling local sorting also avoids another read');
+});
+
+test('payment timestamp sort survives search results and client-side payment filtering', async t => {
+  const s = await openScreen(t, { owner: [owner] });
+  const records = [
+    { ...receipt(10), created_at: '2026-05-30 00:00:00', payment_status: 'paid',
+      payment_status_paid_at: '2026-05-10 12:00:00.000' },
+    { ...receipt(7), created_at: '2026-05-31 00:00:00', payment_status: 'paid',
+      payment_status_paid_at: '2026-05-20 12:00:00.000' },
+    { ...receipt(9), created_at: '2026-05-29 00:00:00', payment_status: 'unpaid',
+      payment_status_paid_at: '2026-05-15 12:00:00.000' },
+    { ...receipt(3), created_at: '2026-05-28 00:00:00', payment_status: 'paid',
+      payment_status_paid_at: '2026-05-15 12:00:00.000' },
+    { ...receipt(11), created_at: '2026-05-27 00:00:00', payment_status: 'paid',
+      payment_status_paid_at: null },
+  ];
+
+  s.sortByPaymentStatusPaidAt();
+  const search = s.refreshAllReceiptsPage('search');
+  assert.equal(s.reads[0].mode, 'search');
+  assert.deepEqual(s.reads[0].params.client_name, [owner]);
+  s.reads[0].reply(records, {
+    client_names: [owner],
+    receipt_numbers: records.map(record => record.receipt_number),
+  });
+  await search;
+
+  assert.deepEqual(s.cards(), [7, 9, 3, 10, 11], 'a search publication uses the active payment timestamp order');
+  assert.deepEqual(s.STATE.receipts, records, 'publishing a sorted search result preserves source order');
+
+  s.filterPaymentStatus('paid');
+  assert.equal(s.f.paymentStatus, 'paid');
+  assert.deepEqual(s.cards(), [7, 3, 10, 11], 'client-side payment filtering retains the active sort');
+  s.renderAll();
+  assert.deepEqual(s.cards(), [7, 3, 10, 11], 'subsequent renders keep the active sort after filtering');
+  assert.deepEqual(s.STATE.receipts, records, 'filtering and rerendering do not mutate search results');
+
+  s.filterPaymentStatus('all');
+  s.sortByPaymentStatusPaidAt();
+  assert.equal(s.f.sortByPaymentStatusPaidAt, false);
+  assert.deepEqual(s.cards(), [7, 10, 9, 3, 11],
+    'disabling payment sorting restores created_at DESC even when API timestamps are strings');
+  assert.deepEqual(s.STATE.receipts, records, 'restoring default order keeps the search result array untouched');
+});
+
+test('receipt cards display only valid payment_status_paid_at, separately from payout date', async t => {
+  const s = await openScreen(t);
+  s.STATE.receipts = [
+    { ...receipt(31), payment_status_paid_at: '2026-05-17 13:14:15.123', paid_at: '2026-05-31 23:59:59.000' },
+    { ...receipt(32), payment_status_paid_at: null, paid_at: '2026-05-30 23:59:59.000' },
+    { ...receipt(33), payment_status_paid_at: '2026-02-30 13:14:15.123', paid_at: '2026-05-29 23:59:59.000' },
+    { ...receipt(34), payment_status_paid_at: '', paid_at: null },
+  ];
+  s.renderAll();
+  const html = document.getElementById('receiptsList').innerHTML;
+  const card = id => html.match(new RegExp(
+    `<article class="record-card receipt-record" data-kind="receipt" data-id="${id}"[\\s\\S]*?<\\/article>`
+  ))?.[0] ?? '';
+
+  const validCard = card(31);
+  assert.match(validCard, /data-payment-status-paid-at="2026-05-17 13:14:15\.123"/);
+  assert.match(validCard, /datetime="2026-05-17T13:14:15\.123"/);
+  assert.match(validCard, /توقيت تأكيد الدفع:/);
+  assert.match(validCard, /تاريخ الصرف:/, 'payout date remains a distinct, separate field');
+  for (const id of [32, 33, 34]) {
+    assert.doesNotMatch(card(id), /data-payment-status-paid-at=|توقيت تأكيد الدفع:/,
+      `receipt ${id} must not get an invented payment timestamp or a paid_at fallback`);
+  }
+  assert.equal([...html.matchAll(/توقيت تأكيد الدفع:/g)].length, 1);
 });
 
 test('receipt payment update applies the server timestamp and preserves the field when omitted', async t => {
@@ -165,8 +238,12 @@ test('receipt payment update applies the server timestamp and preserves the fiel
 
   await s.updateReceiptPaymentStatus(1, 'paid');
   assert.equal(record.payment_status_paid_at, paidAt, 'receipt card state uses the canonical server timestamp');
+  assert.match(document.getElementById('receiptsList').innerHTML, /data-payment-status-paid-at="2026-05-15 09:08:07\.006"/,
+    'the paid transition timestamp is rendered immediately');
   await s.updateReceiptPaymentStatus(1, 'unpaid');
   assert.equal(record.payment_status_paid_at, null, 'a returned null clears the timestamp on unpay');
+  assert.doesNotMatch(document.getElementById('receiptsList').innerHTML, /data-payment-status-paid-at=/,
+    'the displayed timestamp disappears after a real transition to unpaid');
 
   const retained = '2025-01-02 03:04:05.678';
   record.payment_status_paid_at = retained;
@@ -176,6 +253,8 @@ test('receipt payment update applies the server timestamp and preserves the fiel
   }));
   await s.updateReceiptPaymentStatus(1, 'paid');
   assert.equal(record.payment_status_paid_at, retained, 'a response without the new field does not erase existing data');
+  assert.match(document.getElementById('receiptsList').innerHTML, /data-payment-status-paid-at="2025-01-02 03:04:05\.678"/,
+    'the existing timestamp remains visible when a response omits the field');
 });
 
 test('direct list: a passive burst yields one current-range read; obsolete rows cannot prune the office or change sorting', async t => {
