@@ -169,9 +169,61 @@ function _updatePaymentStatusPaidAtSortButtonStyle() {
   if (!page) return;
   const btn = page.querySelector('[data-action="sort-by-payment-status-paid-at"]');
   if (btn) {
-    btn.style.cssText = STATE.filters.receipts.sortByPaymentStatusPaidAt
+    const active = STATE.filters.receipts.sortByPaymentStatusPaidAt;
+    btn.style.cssText = active
       ? 'background:#7c3aed;color:#fff;border-color:#7c3aed;'
       : '';
+    btn.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+  }
+}
+
+// renderAll() refuses stale or in-flight snapshots, so don't expose a sort action that cannot repaint.
+function _syncPaymentStatusPaidAtSortButtonDisabled() {
+  const btn = getPage()?.querySelector('[data-action="sort-by-payment-status-paid-at"]');
+  if (btn) btn.disabled = !_isReceiptViewCurrent();
+}
+
+function _countPaymentStatusPaidAtValues(records) {
+  return records.reduce((counts, record) => {
+    if (_getReceiptPaymentStatusPaidAtTimestamp(record) !== null) {
+      counts.valid += 1;
+    } else {
+      const raw = record?.payment_status_paid_at;
+      if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+        counts.missing += 1;
+      } else {
+        counts.invalid += 1;
+      }
+    }
+    return counts;
+  }, { valid: 0, missing: 0, invalid: 0 });
+}
+
+function _formatPaymentStatusPaidAtCounts(counts) {
+  return `${counts.valid} صالح، ${counts.missing} مفقود/فارغ، ${counts.invalid} غير صالح`;
+}
+
+function _updatePaymentStatusPaidAtSortFeedback(records) {
+  const feedback = document.getElementById('paymentStatusPaidAtSortFeedback');
+  if (!feedback) return;
+  const active = STATE.filters.receipts.sortByPaymentStatusPaidAt;
+  feedback.hidden = !active;
+  if (!active) {
+    feedback.textContent = '';
+    return;
+  }
+
+  const loaded = Array.isArray(STATE.receipts) ? STATE.receipts : [];
+  const loadedCounts = _countPaymentStatusPaidAtValues(loaded);
+  const visibleCounts = _countPaymentStatusPaidAtValues(records);
+  const loadedSummary = `ضمن المحمّل: ${_formatPaymentStatusPaidAtCounts(loadedCounts)} من ${loaded.length}.`;
+
+  if (records.length === 0) {
+    feedback.textContent = `لا توجد نماذج مطابقة للترشيح الحالي. ${loadedSummary}`;
+  } else if (visibleCounts.valid === 0) {
+    feedback.textContent = `لا توجد تواريخ تأكيد دفع صالحة ضمن النماذج المعروضة؛ بقي ترتيبها كما كان. المعروض: ${_formatPaymentStatusPaidAtCounts(visibleCounts)}. ${loadedSummary}`;
+  } else {
+    feedback.textContent = `تم ترتيب النماذج المعروضة حسب توقيت تأكيد الدفع (الأحدث أولًا). المعروض: ${_formatPaymentStatusPaidAtCounts(visibleCounts)}. ${loadedSummary}`;
   }
 }
 
@@ -723,7 +775,8 @@ function renderReceiptsControls() {
       <button type="button" data-action="clear-receipt-dates" class="range-btn">مسح</button>
       <button type="button" data-action="print-filtered" data-tab="receipts" class="pdf-btn"${outputDisabled}>📄 تصدير PDF</button>
       <button type="button" data-action="export-excel-filtered" data-tab="receipts" class="excel-btn"${outputDisabled}>📊 تصدير Excel</button>
-       <button type="button" data-action="sort-by-payment-status-paid-at" class="range-btn" style="${f.sortByPaymentStatusPaidAt ? 'background:#7c3aed;color:#fff;border-color:#7c3aed;' : ''}">📅 تنظيم المدفوعات</button>
+      <button type="button" data-action="sort-by-payment-status-paid-at" class="range-btn" aria-pressed="${f.sortByPaymentStatusPaidAt ? 'true' : 'false'}"${_isReceiptViewCurrent() ? '' : ' disabled'} style="${f.sortByPaymentStatusPaidAt ? 'background:#7c3aed;color:#fff;border-color:#7c3aed;' : ''}">📅 تنظيم المدفوعات</button>
+      <div id="paymentStatusPaidAtSortFeedback" role="status" aria-live="polite" style="flex:1 0 100%;font-size:.875rem;line-height:1.5;color:#475569;"${f.sortByPaymentStatusPaidAt ? '' : ' hidden'}></div>
       <div class="status-filter-group" data-filter-group="disbursement" style="display:flex;gap:6px;align-items:flex-end;">
         <button type="button" data-action="status-filter" data-status="all"
           class="range-btn" style="${normalizeStatusFilterValue(f.status) === 'all' ? 'background:#2563eb;color:#fff;border-color:#2563eb;' : ''}">📋 الكل</button>
@@ -969,6 +1022,7 @@ function renderReceiptList(_preFiltered) {
   const container = document.getElementById('receiptsList');
   if (!container) return;
   const filtered = _preFiltered || getReceiptCardsFiltered();
+  _updatePaymentStatusPaidAtSortFeedback(filtered);
 
   // Preserve active note focus before rebuild
   const activeEl = document.activeElement;
@@ -1116,6 +1170,7 @@ async function loadReceiptsData(mode, options = {}) {
     // applied locally before computing the summary or limiting the display.
     if (!f.from || !f.to) mode = 'list';
     if (mode === 'search') _showReceiptsLoading();
+    _syncPaymentStatusPaidAtSortButtonDisabled();
 
     if (mode === 'list') {
       // ── list.php: fast, 1 query, all receipts in date range ──
@@ -1184,6 +1239,7 @@ async function loadReceiptsData(mode, options = {}) {
   } finally {
     STATE.loading = false;
     if (mode === 'search') _hideReceiptsLoading();
+    _syncPaymentStatusPaidAtSortButtonDisabled();
     _syncBulkOutputButtons(); // after the overlay restores controls
     if (_isReceiptViewCurrent()) _releaseVisit();
     // Only drain a newer revision, and only if visibility and recovery allow it.
@@ -2254,7 +2310,9 @@ function bindPageEvents() {
       return;
     }
 
-    if (event.target.closest('[data-action="sort-by-payment-status-paid-at"]')) {
+    const paymentStatusPaidAtSortBtn = event.target.closest('[data-action="sort-by-payment-status-paid-at"]');
+    if (paymentStatusPaidAtSortBtn) {
+      if (STATE.loading || paymentStatusPaidAtSortBtn.disabled || !_isReceiptViewCurrent()) return;
       STATE.filters.receipts.sortByPaymentStatusPaidAt = !STATE.filters.receipts.sortByPaymentStatusPaidAt;
       _updatePaymentStatusPaidAtSortButtonStyle();
       renderAll();
@@ -2413,6 +2471,7 @@ function _syncBulkOutputButtons() {
 function _invalidateReceipts(isPassive = false) {
   ++_refreshRevision;
   if (!isPassive) _refreshPassiveOnly = false;
+  _syncPaymentStatusPaidAtSortButtonDisabled();
   _syncBulkOutputButtons();
 }
 

@@ -15,7 +15,21 @@ function receipt(id, client = owner, company = office) {
 
 function element() {
   const classes = new Set(), listeners = new Map(), popupParts = new Map();
-  return { dataset: {}, classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) }, innerHTML: '',
+  let html = '';
+  return { dataset: {}, classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
+    get innerHTML() { return html; },
+    set innerHTML(value) { this.setInnerHTML(value); },
+    setInnerHTML(value) {
+      html = String(value ?? '');
+      this.children = [...html.matchAll(/<article\b[^>]*>/g)].map(match => {
+        const tag = match[0];
+        return { dataset: {
+          kind: /data-kind="([^"]*)"/.exec(tag)?.[1],
+          id: /data-id="([^"]*)"/.exec(tag)?.[1],
+        } };
+      });
+    },
+    textContent: '', hidden: false, style: { cssText: '' }, disabled: false,
     children: [], appendChild(child) { this.children.push(child); }, remove() {},
     addEventListener(type, fn) { listeners.set(type, fn); }, fire(type, event) { listeners.get(type)?.(event); },
     querySelector(selector) {
@@ -29,7 +43,8 @@ function element() {
 const dateSelector = key => `[data-filter-tab="receipts"][data-filter-key="${key}"]`;
 
 async function mountScreen(t, filters = {}, slots = ['owner', 'company']) {
-  const ids = ['allReceiptsPage', 'receiptsList', 'receiptsSummaryContainer', 'receiptsLoadingOverlay', ...slots.map(key => `ms-slot-${key}`)];
+  const ids = ['allReceiptsPage', 'receiptsList', 'receiptsSummaryContainer', 'receiptsLoadingOverlay',
+    'paymentStatusPaidAtSortFeedback', ...slots.map(key => `ms-slot-${key}`)];
   const elements = new Map(ids.map(id => [id, element()]));
   elements.get('receiptsLoadingOverlay').classList.add('ar-loading-overlay--hidden');
   const page = elements.get('allReceiptsPage');
@@ -40,13 +55,29 @@ async function mountScreen(t, filters = {}, slots = ['owner', 'company']) {
     listeners.get(event.type)(event);
     return true;
   };
+  const sortActionSelector = '[data-action="sort-by-payment-status-paid-at"]';
+  const sortButton = {
+    dataset: { action: 'sort-by-payment-status-paid-at' },
+    style: { cssText: '' },
+    disabled: false,
+    attributes: { 'aria-pressed': 'false' },
+    setAttribute(name, value) { this.attributes[name] = String(value); },
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    closest(selector) {
+      return selector === sortActionSelector || selector === '[data-action]' ? this : null;
+    },
+    click() {
+      if (this.disabled) return;
+      page.dispatchEvent({ type: 'click', target: this });
+    },
+  };
+  const getSortButton = () => page.innerHTML.includes('data-action="sort-by-payment-status-paid-at"') ? sortButton : null;
   const fire = (type, selector, control) => page.dispatchEvent({
     type, target: { closest: s => s === selector ? control : null },
   });
   const quickRange = days => fire('click', '[data-range]', { dataset: { range: 'receipts', days: days?.toString() } });
   const clearDates = () => fire('click', '[data-action]', { dataset: { action: 'clear-receipt-dates' } });
-  const sortByPaymentStatusPaidAt = () => fire('click', '[data-action="sort-by-payment-status-paid-at"]',
-    { dataset: { action: 'sort-by-payment-status-paid-at' } });
+  const sortByPaymentStatusPaidAt = () => getSortButton()?.click();
   const filterPaymentStatus = paymentStatus => fire('click', '[data-action="payment-status-filter"]',
     { dataset: { paymentStatus } });
   globalThis.document = { getElementById: id => elements.get(id) ?? null,
@@ -80,9 +111,11 @@ async function mountScreen(t, filters = {}, slots = ['owner', 'company']) {
     dataset: { filterTab: 'receipts', filterKey: key }, value: f[key], disabled: false,
   }]));
   const controls = [...fields.values(), { dataset: {}, disabled: true }];
-  page.querySelector = selector => fields.get(selector) ?? null;
+  page.querySelector = selector => fields.get(selector)
+    ?? (selector === sortActionSelector ? getSortButton() : null);
   const bulkButtons = ['print-filtered', 'export-excel-filtered'].map(action => ({ dataset: { action, tab: 'receipts' } }));
-  page.querySelectorAll = selector => selector.includes('.range-toolbar input') ? [...controls, ...bulkButtons]
+  page.querySelectorAll = selector => selector.includes('.range-toolbar input')
+    ? [...controls, getSortButton(), ...bulkButtons].filter(Boolean)
     : selector.includes('[data-action="print-filtered"]') ? bulkButtons : [];
   const inputDate = (key, value) => {
     const field = page.querySelector(dateSelector(key));
@@ -92,11 +125,13 @@ async function mountScreen(t, filters = {}, slots = ['owner', 'company']) {
   const initial = screen.initAllReceiptsPage();
   assert.doesNotMatch(page.innerHTML, /data-action="apply-filter"|apply-btn/);
   assert.equal(reads.length, 1);
-  const cards = () => [...elements.get('receiptsList').innerHTML.matchAll(/data-kind="receipt" data-id="(\d+)"/g)].map(m => Number(m[1]));
+  const cards = () => elements.get('receiptsList').children
+    .filter(card => card.dataset.kind === 'receipt').map(card => Number(card.dataset.id));
   const change = (passive = false, type = 'receipts:changed') =>
     window.dispatchEvent(new CustomEvent(type, { detail: { passive } }));
   const refresh = () => screen.refreshAllReceiptsPage(f.owner.length || f.number.length ? 'search' : 'list');
-  return { ...screen, initial, refresh, quickRange, clearDates, sortByPaymentStatusPaidAt, filterPaymentStatus, inputDate, change, cards,
+  return { ...screen, initial, refresh, quickRange, clearDates, sortButton: getSortButton, sortByPaymentStatusPaidAt, filterPaymentStatus, inputDate, change, cards,
+    feedback: elements.get('paymentStatusPaidAtSortFeedback'), feedbackText: () => elements.get('paymentStatusPaidAtSortFeedback').textContent,
     f, page, reads, controls, bulkButtons, ReceiptRepository,
     clickBulk: button => fire('click', '[data-action]', button) };
 }
@@ -135,11 +170,16 @@ test('payment timestamp sort uses only payment_status_paid_at and preserves filt
   s.renderAll();
 
   assert.match(s.page.innerHTML, /data-action="sort-by-payment-status-paid-at"[^>]*>📅 تنظيم المدفوعات<\/button>/);
+  assert.ok(s.sortButton(), 'the sort button is rendered in the toolbar');
   assert.doesNotMatch(s.page.innerHTML, /sort-by-payout-date|تنظيم الصرف/);
   assert.deepEqual(s.cards(), [10, 3, 9, 11, 12, 2, 7], 'disabled mode keeps created_at DESC');
 
   s.sortByPaymentStatusPaidAt();
   assert.equal(s.f.sortByPaymentStatusPaidAt, true);
+  assert.equal(s.sortButton().getAttribute('aria-pressed'), 'true');
+  assert.match(s.sortButton().style.cssText, /background:#7c3aed/);
+  assert.match(s.feedbackText(), /تم ترتيب النماذج المعروضة/);
+  assert.match(s.feedbackText(), /4 صالح، 2 مفقود\/فارغ، 1 غير صالح/);
   assert.deepEqual(s.cards(), [7, 9, 3, 10, 11, 12, 2],
     'valid payment timestamps lead newest-first; timestamp ties and missing values retain incoming order');
   assert.deepEqual(s.STATE.receipts, records, 'sorting must not mutate the source receipt array');
@@ -148,10 +188,67 @@ test('payment timestamp sort uses only payment_status_paid_at and preserves filt
 
   s.sortByPaymentStatusPaidAt();
   assert.equal(s.f.sortByPaymentStatusPaidAt, false);
+  assert.equal(s.sortButton().getAttribute('aria-pressed'), 'false');
+  assert.equal(s.feedback.hidden, true);
   assert.deepEqual(s.cards(), [10, 3, 9, 11, 12, 2, 7], 'toggling off restores the normal default ordering');
   assert.deepEqual([s.f.owner, s.f.company, s.f.from, s.f.to], [[owner], [office], mayRange.from, mayRange.to]);
   assert.deepEqual(s.STATE.receipts, records, 'restoring default order must not mutate the source receipt array');
   assert.equal(s.reads.length, 0, 'disabling local sorting also avoids another read');
+});
+
+test('the rendered sort button is unavailable for in-flight or failed list snapshots', async t => {
+  const s = await mountScreen(t, { ...mayRange });
+  const button = s.sortButton();
+  assert.ok(button);
+  assert.equal(button.disabled, true, 'initial list load keeps the visible sort button disabled');
+  s.sortByPaymentStatusPaidAt();
+  assert.equal(s.f.sortByPaymentStatusPaidAt, false, 'a disabled control cannot toggle sort state');
+
+  const records = [
+    { ...receipt(1), created_at: 100, payment_status_paid_at: '2026-05-20 12:00:00' },
+    { ...receipt(2), created_at: 200, payment_status_paid_at: '2026-05-10 12:00:00' },
+  ];
+  s.reads[0].reply(records);
+  await s.initial;
+  assert.equal(button.disabled, false);
+  assert.deepEqual(s.cards(), [2, 1]);
+  s.sortByPaymentStatusPaidAt();
+  assert.deepEqual(s.cards(), [1, 2], 'the rendered button sorts the current DOM after publication');
+
+  const failedRefresh = s.refreshAllReceiptsPage('list');
+  assert.equal(button.disabled, true);
+  s.sortByPaymentStatusPaidAt();
+  assert.equal(s.f.sortByPaymentStatusPaidAt, true);
+  s.reads[1].fail(new Error('offline'));
+  await assert.rejects(failedRefresh, /offline/);
+  assert.equal(button.disabled, true, 'a failed refresh leaves the stale-view sort control disabled');
+  assert.deepEqual(s.cards(), [1, 2]);
+});
+
+test('no valid payment timestamps keep stable order and explain why the cards did not move', async t => {
+  const s = await openScreen(t, { ...mayRange });
+  const records = [
+    { ...receipt(8), created_at: 80, receipt_date: '2026-05-01', updated_at: '2026-05-01 00:00:00',
+      paid_at: '2026-05-01 00:00:00', payment_status_paid_at: null },
+    { ...receipt(4), created_at: 40, receipt_date: '2026-05-31', updated_at: '2026-05-31 00:00:00',
+      paid_at: '2026-05-31 00:00:00', payment_status_paid_at: '' },
+    { ...receipt(3), created_at: 30, receipt_date: '2026-05-15', updated_at: '2026-05-15 00:00:00',
+      paid_at: '2026-05-15 00:00:00', payment_status_paid_at: '2026-02-30 00:00:00' },
+    { ...receipt(2), created_at: 20, receipt_date: '2026-05-28', updated_at: '2026-05-28 00:00:00',
+      paid_at: '2026-05-28 00:00:00', payment_status_paid_at: undefined },
+  ];
+  s.STATE.receipts = records;
+  s.renderAll();
+  const sourceBefore = structuredClone(s.STATE.receipts);
+  assert.deepEqual(s.cards(), [8, 4, 3, 2]);
+
+  s.sortByPaymentStatusPaidAt();
+  assert.deepEqual(s.cards(), [8, 4, 3, 2], 'all invalid/missing values preserve the incoming DOM order');
+  assert.notDeepEqual(s.cards(), [4, 2, 3, 8], 'paid_at, updated_at, and receipt_date are not fallbacks');
+  assert.match(s.feedbackText(), /لا توجد تواريخ تأكيد دفع صالحة/);
+  assert.match(s.feedbackText(), /0 صالح، 3 مفقود\/فارغ، 1 غير صالح/);
+  assert.deepEqual(s.STATE.receipts, sourceBefore, 'the source array remains unchanged');
+  assert.equal(s.reads.length, 0, 'local sorting and feedback do not request new data');
 });
 
 test('payment timestamp sort survives search results and client-side payment filtering', async t => {
@@ -171,6 +268,7 @@ test('payment timestamp sort survives search results and client-side payment fil
 
   s.sortByPaymentStatusPaidAt();
   const search = s.refreshAllReceiptsPage('search');
+  assert.equal(s.sortButton().disabled, true, 'the rendered sort control is disabled while search data loads');
   assert.equal(s.reads[0].mode, 'search');
   assert.deepEqual(s.reads[0].params.client_name, [owner]);
   s.reads[0].reply(records, {
@@ -178,6 +276,7 @@ test('payment timestamp sort survives search results and client-side payment fil
     receipt_numbers: records.map(record => record.receipt_number),
   });
   await search;
+  assert.equal(s.sortButton().disabled, false, 'the sort control is restored after search publishes');
 
   assert.deepEqual(s.cards(), [7, 9, 3, 10, 11], 'a search publication uses the active payment timestamp order');
   assert.deepEqual(s.STATE.receipts, records, 'publishing a sorted search result preserves source order');
@@ -658,7 +757,7 @@ test('date-wide options prune the last owner: never publish the narrow result; o
   assert.deepEqual(s.cards(), [1]);
   const list = document.getElementById('receiptsList');
   let html = list.innerHTML;
-  const publish = t.mock.fn(value => { html = value; });
+  const publish = t.mock.fn(value => { html = value; list.setInnerHTML(value); });
   Object.defineProperty(list, 'innerHTML', { get: () => html, set: publish });
 
   s.quickRange(1);
