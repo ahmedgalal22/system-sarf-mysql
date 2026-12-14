@@ -350,6 +350,10 @@ let _selectedClient = null;
 let _balanceActionType = 'deposit';
 let _activeOwnerDetailsTab = 'movements';
 let _lastOwnerDetailsClientId = null;
+let _ownerLedgerEntries = [];
+let _ownerLedgerFromDate = '';
+let _ownerLedgerToDate = '';
+let _ownerLedgerSearchQuery = '';
 let _ownerDetailsLoadSeq = 0;
 let _ownerListLoadSeq = 0;
 let _ownerListCountReady = false;
@@ -895,11 +899,62 @@ async function _getClient(type, id, options = {}) {
   return OwnersModule.getClientByType(type, id, options);
 }
 
+function _renderOwnerLedgerRows() {
+  const body = document.getElementById('clientLedgerBody');
+  if (!body) return;
+
+  const query = String(_ownerLedgerSearchQuery || '').trim().toLocaleLowerCase();
+  const filtered = _ownerLedgerEntries.filter((entry) => {
+    const date = _dateLabel(entry.date || entry.applied_at);
+    if (_ownerLedgerFromDate && date < _ownerLedgerFromDate) return false;
+    if (_ownerLedgerToDate && date > _ownerLedgerToDate) return false;
+    if (!query) return true;
+
+    const searchableText = [
+      date,
+      formatLedgerEntryTime(entry),
+      _fmt(entry.amount),
+      _ledgerNote(entry),
+    ].join(' ').toLocaleLowerCase();
+    return searchableText.includes(query);
+  });
+
+  body.innerHTML = filtered.length ? filtered.map(entry => `
+    <tr>
+      <td class="p-2 text-right">${_dateLabel(entry.date || entry.applied_at)}</td>
+      <td class="p-2 text-right">${formatLedgerEntryTime(entry)}</td>
+      <td class="p-2 text-right font-semibold">${_fmt(entry.amount)}</td>
+      <td class="p-2 text-right">${_ledgerNote(entry)}</td>
+    </tr>
+  `).join('') : `<tr><td colspan="4" class="text-center text-muted p-4">لا توجد حركات</td></tr>`;
+
+  const period = [
+    _ownerLedgerFromDate && `من ${_ownerLedgerFromDate}`,
+    _ownerLedgerToDate && `إلى ${_ownerLedgerToDate}`,
+  ].filter(Boolean).join(' ');
+  if (period) body.dataset.period = period;
+  else delete body.dataset.period;
+}
+
+function _bindOwnerLedgerSearch() {
+  const searchEl = document.getElementById('clientLedgerSearchInput');
+  if (!searchEl || searchEl.dataset.ownerLedgerBound === '1') return;
+  searchEl.dataset.ownerLedgerBound = '1';
+  searchEl.addEventListener('input', function () {
+    _ownerLedgerSearchQuery = this.value || '';
+    _renderOwnerLedgerRows();
+  });
+}
+
 async function _renderLedger(client, preloadedLedger = null) {
   const rawLedger = Array.isArray(preloadedLedger)
     ? preloadedLedger
     : await OwnersModule.getClientLedger(client.id, client.type);
-  const ledger = rawLedger.slice().sort(compareLedgerEntriesChronologicalDesc);
+  _ownerLedgerEntries = rawLedger.slice().sort(compareLedgerEntriesChronologicalDesc);
+  _ownerLedgerFromDate = '';
+  _ownerLedgerToDate = '';
+  _ownerLedgerSearchQuery = '';
+  const ledger = _ownerLedgerEntries;
   return `
     <section class="ent-tab-section">
       <div class="ent-section-header">
@@ -913,6 +968,10 @@ async function _renderLedger(client, preloadedLedger = null) {
         <div class="form-group mb-0">
           <label class="label mb-2 text-muted text-xs" for="clientToDate">إلى</label>
           <input id="clientToDate" type="date" class="input input-sm">
+        </div>
+        <div class="form-group mb-0">
+          <label class="label mb-2 text-muted text-xs" for="clientLedgerSearchInput">بحث في تفاصيل الحركات</label>
+          <input id="clientLedgerSearchInput" type="search" class="input input-sm" placeholder="ابحث في الحركات...">
         </div>
         <div class="ent-filter-actions">
           <button type="button" data-action="client-apply-filter" data-id="${client.id}" data-type="${client.type}"
@@ -2008,6 +2067,7 @@ async function showOwnerDetails(id, type = 'owner', options = {}) {
     </div>
   `;
 
+  _bindOwnerLedgerSearch();
   _bindOwnerAccountDetailsControls();
 
   if (typeof window.showPage === 'function') {
@@ -2396,26 +2456,15 @@ function attachOwnersPageListeners() {
       const ctype = clientFilterBtn.dataset.type || _selectedClient?.type || 'owner';
       const from = document.getElementById('clientFromDate')?.value || '';
       const to = document.getElementById('clientToDate')?.value || '';
+      const searchEl = document.getElementById('clientLedgerSearchInput');
       const body = document.getElementById('clientLedgerBody');
       if (!body) return;
       const ledger = await OwnersModule.getClientLedger(String(id), ctype);
-      const filtered = ledger
-        .filter(e1 => {
-          const d = _dateLabel(e1.date || e1.applied_at);
-          if (from && d < from) return false;
-          if (to && d > to) return false;
-          return true;
-        })
-        .sort(compareLedgerEntriesChronologicalDesc);
-      body.innerHTML = filtered.length ? filtered.map(e1 => `
-        <tr>
-          <td class="p-2 text-right">${_dateLabel(e1.date || e1.applied_at)}</td>
-          <td class="p-2 text-right">${formatLedgerEntryTime(e1)}</td>
-          <td class="p-2 text-right font-semibold">${_fmt(e1.amount)}</td>
-          <td class="p-2 text-right">${_ledgerNote(e1)}</td>
-        </tr>
-      `).join('') : `<tr><td colspan="4" class="text-center text-muted p-4">لا توجد حركات</td></tr>`;
-      body.dataset.period = [from && `من ${from}`, to && `إلى ${to}`].filter(Boolean).join(' ');
+      _ownerLedgerEntries = ledger.slice().sort(compareLedgerEntriesChronologicalDesc);
+      _ownerLedgerFromDate = from;
+      _ownerLedgerToDate = to;
+      _ownerLedgerSearchQuery = searchEl?.value || '';
+      _renderOwnerLedgerRows();
       return;
     }
 
@@ -2423,6 +2472,7 @@ function attachOwnersPageListeners() {
     if (clientClearBtn) {
       const fromEl = document.getElementById('clientFromDate');
       const toEl = document.getElementById('clientToDate');
+      const searchEl = document.getElementById('clientLedgerSearchInput');
       if (fromEl) fromEl.value = '';
       if (toEl) toEl.value = '';
       const id = clientClearBtn.dataset.id;
@@ -2430,16 +2480,11 @@ function attachOwnersPageListeners() {
       const body = document.getElementById('clientLedgerBody');
       if (!body) return;
       const rawLedger = await OwnersModule.getClientLedger(String(id), ctype);
-      const ledger = rawLedger.slice().sort(compareLedgerEntriesChronologicalDesc);
-      body.innerHTML = ledger.length ? ledger.map(e1 => `
-        <tr>
-          <td class="p-2 text-right">${_dateLabel(e1.date || e1.applied_at)}</td>
-          <td class="p-2 text-right">${formatLedgerEntryTime(e1)}</td>
-          <td class="p-2 text-right font-semibold">${_fmt(e1.amount)}</td>
-          <td class="p-2 text-right">${_ledgerNote(e1)}</td>
-        </tr>
-      `).join('') : `<tr><td colspan="4" class="text-center text-muted p-4">لا توجد حركات</td></tr>`;
-      delete body.dataset.period;
+      _ownerLedgerEntries = rawLedger.slice().sort(compareLedgerEntriesChronologicalDesc);
+      _ownerLedgerFromDate = '';
+      _ownerLedgerToDate = '';
+      _ownerLedgerSearchQuery = searchEl?.value || '';
+      _renderOwnerLedgerRows();
       return;
     }
   });

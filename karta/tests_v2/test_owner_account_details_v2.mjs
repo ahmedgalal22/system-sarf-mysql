@@ -1330,7 +1330,7 @@ test('Owner statement prints only the displayed movement rows and applied period
   const bar = page.innerHTML.match(/<div class="filter-row ent-filter-bar[^"]*">([\s\S]*?)<\/div>\s*<div class="table-wrapper">/)[1];
   const fields = Array.from(bar.matchAll(/<div\b[^>]*>([\s\S]*?)<\/div>/g), ([, field]) =>
     Array.from(field.matchAll(/\s(?:id|data-action)="([^"]+)"/g), ([, control]) => control));
-  assert.deepEqual(fields, [['clientFromDate'], ['clientToDate'], ['client-apply-filter', 'client-clear-filter'], ['client-print-ledger']]);
+  assert.deepEqual(fields, [['clientFromDate'], ['clientToDate'], ['clientLedgerSearchInput'], ['client-apply-filter', 'client-clear-filter'], ['client-print-ledger']]);
 
   const body = document.getElementById('clientLedgerBody');
   const from = document.getElementById('clientFromDate');
@@ -1370,4 +1370,50 @@ test('Owner statement prints only the displayed movement rows and applied period
   assert.match(all, /جميع الفترات/);
   assert.match(all, /رصيد افتتاحي/);
   assert.equal(body.rows.length, 3);
+});
+
+test('Owner movements search matches visible transaction details and composes with date filters', async () => {
+  resetMockServer();
+  const opening = mockLedgerEntries[0];
+  mockLedgerEntries.push(
+    { ...opening, id: 101, date: '2026-06-15', applied_at: '2026-06-15 11:30:00', amount: 132500, note: 'نقل & تفريغ' },
+    { ...opening, id: 102, date: '2026-06-19', applied_at: '2026-06-19 16:45:00', type: 'receipt_due', amount: 400000 },
+  );
+  await showOwnerDetails('1', 'owner');
+
+  const body = document.getElementById('clientLedgerBody');
+  const search = document.getElementById('clientLedgerSearchInput');
+  const from = document.getElementById('clientFromDate');
+  const to = document.getElementById('clientToDate');
+  const owner = { id: '1', type: 'owner' };
+  assert.ok(search, 'Search input should be available in the movements tab');
+
+  let requestCount = apiRequestLog.length;
+  search.value = '2500.00';
+  await search.trigger('input');
+  assert.equal(apiRequestLog.length, requestCount, 'Typing a search must filter locally without reloading the ledger');
+  assert.deepEqual(body.rows.map(row => row.cells[2].textContent), ['2500.00']);
+
+  search.value = 'نقل';
+  await search.trigger('input');
+  assert.deepEqual(body.rows.map(row => row.cells[3].textContent), ['نقل & تفريغ']);
+
+  from.value = '2026-06-19';
+  to.value = '2026-06-19';
+  await clickAction('client-apply-filter', owner);
+  assert.equal(body.rows.length, 1);
+  assert.match(body.rows[0].cells[0].textContent, /لا توجد حركات/);
+
+  search.value = 'مستحق';
+  await search.trigger('input');
+  assert.deepEqual(body.rows.map(row => row.cells[3].textContent), ['قيمة كارتات مستحقة له']);
+  assert.deepEqual(body.rows.map(row => row.cells[0].textContent), ['2026-06-19']);
+
+  await clickAction('client-clear-filter', owner);
+  assert.equal(search.value, 'مستحق', 'Clearing date controls should leave the independent search intact');
+  assert.deepEqual(body.rows.map(row => row.cells[3].textContent), ['قيمة كارتات مستحقة له']);
+
+  search.value = '';
+  await search.trigger('input');
+  assert.equal(body.rows.length, 3, 'Clearing the search restores all rows when no date range is applied');
 });
