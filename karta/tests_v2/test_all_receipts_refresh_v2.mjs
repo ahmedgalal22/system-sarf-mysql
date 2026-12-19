@@ -313,13 +313,13 @@ test('receipt cards display only valid payment_status_paid_at, separately from p
   const validCard = card(31);
   assert.match(validCard, /data-payment-status-paid-at="2026-05-17 13:14:15\.123"/);
   assert.match(validCard, /datetime="2026-05-17T13:14:15\.123"/);
-  assert.match(validCard, /توقيت تأكيد الدفع:/);
+  assert.match(validCard, /توقيت الدفع:/);
   assert.match(validCard, /تاريخ الصرف:/, 'payout date remains a distinct, separate field');
   for (const id of [32, 33, 34]) {
-    assert.doesNotMatch(card(id), /data-payment-status-paid-at=|توقيت تأكيد الدفع:/,
+    assert.doesNotMatch(card(id), /data-payment-status-paid-at=|توقيت الدفع:/,
       `receipt ${id} must not get an invented payment timestamp or a paid_at fallback`);
   }
-  assert.equal([...html.matchAll(/توقيت تأكيد الدفع:/g)].length, 1);
+  assert.equal([...html.matchAll(/توقيت الدفع:/g)].length, 1);
 });
 
 test('receipt payment update applies the server timestamp and preserves the field when omitted', async t => {

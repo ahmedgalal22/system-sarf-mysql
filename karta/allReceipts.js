@@ -221,7 +221,7 @@ function _updatePaymentStatusPaidAtSortFeedback(records) {
   } else if (visibleCounts.valid === 0) {
     feedback.textContent = `لا توجد تواريخ تأكيد دفع صالحة ضمن النماذج المعروضة؛ بقي ترتيبها كما كان. المعروض: ${_formatPaymentStatusPaidAtCounts(visibleCounts)}. ${loadedSummary}`;
   } else {
-    feedback.textContent = `تم ترتيب النماذج المعروضة حسب توقيت تأكيد الدفع (الأحدث أولًا). المعروض: ${_formatPaymentStatusPaidAtCounts(visibleCounts)}. ${loadedSummary}`;
+    feedback.textContent = `تم ترتيب النماذج المعروضة حسب توقيت الدفع (الأحدث أولًا). المعروض: ${_formatPaymentStatusPaidAtCounts(visibleCounts)}. ${loadedSummary}`;
   }
 }
 
@@ -885,7 +885,7 @@ function buildReceiptCardHtml(record, opts = {}) {
   const paymentStatusPaidAt = _formatReceiptPaymentStatusPaidAt(paymentStatusPaidAtRaw);
   const paymentStatusPaidAtHtml = paymentStatusPaidAt === null
     ? ''
-    : `<span style="margin:0 8px;color:#cbd5e1;">|</span><span>توقيت تأكيد الدفع: <time data-payment-status-paid-at="${esc(paymentStatusPaidAtRaw)}" datetime="${esc(paymentStatusPaidAtRaw.replace(' ', 'T'))}">${esc(paymentStatusPaidAt)}</time></span>`;
+    : `<span style="margin:0 8px;color:#cbd5e1;">|</span><span>توقيت الدفع: <time data-payment-status-paid-at="${esc(paymentStatusPaidAtRaw)}" datetime="${esc(paymentStatusPaidAtRaw.replace(' ', 'T'))}">${esc(paymentStatusPaidAt)}</time></span>`;
 
   const paymentStatusControlHtml = readOnly
     ? `<div class="row-status-control no-print" data-receipt-payment-bar="${esc(record.id)}" style="display:inline-flex;align-items:center;gap:4px;"><span style="font-size:0.75rem;font-weight:600;color:#64748b;">حالة الدفع:</span><span class="row-status-badge" data-receipt-payment-status="${esc(receiptPaymentStatus)}" style="background:${payBorder};color:#fff;padding:2px 8px;border-radius:999px;font-size:0.75rem;font-weight:700;">${esc(getReceiptPaymentStatusLabel(receiptPaymentStatus))}</span></div>`
