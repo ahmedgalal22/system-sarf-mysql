@@ -226,6 +226,14 @@ function _effectLabel(effect) {
   }
 }
 
+function _entryDescriptionDisplay(entry) {
+  if (entry?.effect === EFFECTS.OWNER_DEDUCTION) {
+    const note = String(entry.note ?? '').trim();
+    return note || 'خصم';
+  }
+  return entry?.description || entry?.note || '—';
+}
+
 function _typeIcon(type) {
   return type === TREASURY_ENTRY_TYPE.DEPOSIT ? '⬇️' : '⬆️';
 }
@@ -851,7 +859,7 @@ function _renderEntries(entries) {
         <td>
           <span class="${dirClass}">${_typeIcon(e.type)} ${_effectLabel(e.effect)}</span>
         </td>
-        <td>${_esc(e.description || e.note || '—')}</td>
+        <td>${_esc(_entryDescriptionDisplay(e))}</td>
         <td>${_esc(e.client_name || e.employee_name || '—')}</td>
         <td class="font-semibold ${dirClass}">${e.type === TREASURY_ENTRY_TYPE.DEPOSIT ? '+' : '-'}${Money.fmt(e.amount)}</td>
         <td>
@@ -1395,7 +1403,7 @@ function _printTreasuryTab() {
       <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:center;">${_esc(_dateDisplay(e.date))}</td>
       <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:center;">${_esc(_timeDisplay(e.applied_at))}</td>
       <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:right;">${_esc(_typeIcon(e.type))} ${_esc(_effectLabel(e.effect))}</td>
-      <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:right;">${_esc(e.description || e.note || '—')}</td>
+      <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:right;">${_esc(_entryDescriptionDisplay(e))}</td>
       <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:right;">${_esc(e.client_name || e.employee_name || '—')}</td>
       <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:center;font-weight:700;">${amountDisplay}</td>
     </tr>`;
@@ -1843,4 +1851,4 @@ function initTreasuryPage() {
 // Export
 // ═══════════════════════════════════════════════════════════════════════════════
 
-export { TreasuryService, initTreasuryPage, attachTreasuryListeners, _resolveOwnerDeductionSelection as resolveOwnerDeductionSelection };
+export { TreasuryService, initTreasuryPage, attachTreasuryListeners, _resolveOwnerDeductionSelection as resolveOwnerDeductionSelection, _entryDescriptionDisplay as entryDescriptionDisplay };

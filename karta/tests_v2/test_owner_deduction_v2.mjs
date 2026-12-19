@@ -39,7 +39,7 @@ globalThis.localStorage = {
   removeItem(k) { this._m.delete(k); },
 };
 
-const { TreasuryService, resolveOwnerDeductionSelection } = await import('../treasury.js');
+const { TreasuryService, resolveOwnerDeductionSelection, entryDescriptionDisplay } = await import('../treasury.js');
 const { TreasuryRepository } = await import('../services/treasuryRepository.js');
 const { ApiConfig } = await import('../services/apiConfig.js');
 if (typeof ApiConfig?.setMode === 'function') ApiConfig.setMode('server');
@@ -367,4 +367,38 @@ test('5. Static isolation checks confirm dedicated UI/API wiring and untouched s
   assert.match(editPhp, /getActiveByReferenceForUser\(\$username, \$refId, 'owner_deduction', true\)/);
   assert.match(deletePhp, /\$isSalfaWithClient = \(\$existing\['effect'\] \?\? ''\) === 'salfa'/);
   assert.match(deletePhp, /reverseByReferenceForUser\(\$username, \(string\)\$existing\['reference_id'\], 'owner_deduction'\)/);
+});
+
+test('6. owner_deduction description displays saved note (fallback "خصم") in both table and print without altering other entry types', () => {
+  // Owner deduction with specific Arabic note overrides fixed description "خصم"
+  assert.equal(
+    entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: 'مراجعة حساب المالك' }),
+    'مراجعة حساب المالك'
+  );
+
+  // Owner deduction with a different custom note displays that exact note
+  assert.equal(
+    entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: 'تسوية إيجار شهر ديسمبر' }),
+    'تسوية إيجار شهر ديسمبر'
+  );
+
+  // Owner deduction with empty/whitespace/null note falls back to "خصم"
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: '' }), 'خصم');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: '   ' }), 'خصم');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: null }), 'خصم');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم' }), 'خصم');
+
+  // Other treasury entry types preserve exact previous description || note || '—' behavior
+  assert.equal(entryDescriptionDisplay({ effect: 'expense', description: 'بنزين', note: 'ملاحظة' }), 'بنزين');
+  assert.equal(entryDescriptionDisplay({ effect: 'salfa', description: '', note: 'سلفة نقدية' }), 'سلفة نقدية');
+  assert.equal(entryDescriptionDisplay({ effect: 'capital_deposit', description: null, note: null }), '—');
+  assert.equal(entryDescriptionDisplay({ effect: 'salary', description: 'مرتب: أحمد', note: 'شهر 12' }), 'مرتب: أحمد');
+
+  // Both normal table (_renderEntries) and print output (_printTreasuryTab) use _entryDescriptionDisplay(e)
+  const renderBlock = treasuryJs.match(/function _renderEntries\(entries\)\s*\{[\s\S]*?\n\}/);
+  const printBlock = treasuryJs.match(/function _printTreasuryTab\(\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(renderBlock && renderBlock[0].includes('_entryDescriptionDisplay(e)'), '_renderEntries must use _entryDescriptionDisplay(e)');
+  assert.ok(renderBlock && !renderBlock[0].includes('e.description || e.note'), '_renderEntries must not bypass _entryDescriptionDisplay(e)');
+  assert.ok(printBlock && printBlock[0].includes('_entryDescriptionDisplay(e)'), '_printTreasuryTab must use _entryDescriptionDisplay(e)');
+  assert.ok(printBlock && !printBlock[0].includes('e.description || e.note'), '_printTreasuryTab must not bypass _entryDescriptionDisplay(e)');
 });
