@@ -60,7 +60,7 @@ if ($submittedEffect === 'owner_deduction' || $submittedRefType === 'owner_deduc
 
     $rawNote = trim((string)($body['note'] ?? ''));
     $treasuryNote = $rawNote !== '' ? $rawNote : 'تنزيل';
-    $ledgerNote = ($rawNote === '' || $rawNote === 'تنزيل')
+    $ledgerNote = ($rawNote === '' || $rawNote === 'خصم' || $rawNote === 'تنزيل')
         ? 'تنزيل'
         : (strpos($rawNote, 'تنزيل — ') === 0 ? $rawNote : (strpos($rawNote, 'خصم — ') === 0 ? 'تنزيل — ' . substr($rawNote, strlen('خصم — ')) : 'تنزيل — ' . $rawNote));
 

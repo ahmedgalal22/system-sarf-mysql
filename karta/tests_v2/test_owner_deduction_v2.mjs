@@ -1,7 +1,7 @@
 /**
  * node --test karta/tests_v2/test_owner_deduction_v2.mjs
  *
- * Verifies the independent treasury deduction operation ("خصم" / owner_deduction):
+ * Verifies the independent treasury deduction operation ("تنزيل" / owner_deduction):
  *   1. Real TreasuryService.createOwnerDeduction / editEntry / deleteEntry / getSummary / getEntries
  *   2. Real resolveOwnerDeductionSelection (exact match, no partial match, broker/deleted exclusion,
  *      duplicate owner name ambiguity & safe ID disambiguation)
@@ -369,7 +369,7 @@ test('5. Static isolation checks confirm dedicated UI/API wiring and untouched s
   assert.match(deletePhp, /reverseByReferenceForUser\(\$username, \(string\)\$existing\['reference_id'\], 'owner_deduction'\)/);
 });
 
-test('6. owner_deduction description displays saved note (fallback "خصم") in both table and print without altering other entry types', () => {
+test('6. owner_deduction description displays saved note (fallback "تنزيل") in both table and print without altering other entry types', () => {
   // Owner deduction with specific Arabic note overrides fixed description "خصم"
   assert.equal(
     entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: 'مراجعة حساب المالك' }),
@@ -382,11 +382,15 @@ test('6. owner_deduction description displays saved note (fallback "خصم") in 
     'تسوية إيجار شهر ديسمبر'
   );
 
-  // Owner deduction with empty/whitespace/null note falls back to "خصم"
-  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: '' }), 'خصم');
-  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: '   ' }), 'خصم');
-  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: null }), 'خصم');
-  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم' }), 'خصم');
+  // Legacy default labels are displayed with the new visible name.
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: 'خصم' }), 'تنزيل');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: 'خصم — تأمين سيارة' }), 'تنزيل — تأمين سيارة');
+
+  // Empty/whitespace/null notes use the new visible fallback.
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'تنزيل', note: '' }), 'تنزيل');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'تنزيل', note: '   ' }), 'تنزيل');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'تنزيل', note: null }), 'تنزيل');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'تنزيل' }), 'تنزيل');
 
   // Other treasury entry types preserve exact previous description || note || '—' behavior
   assert.equal(entryDescriptionDisplay({ effect: 'expense', description: 'بنزين', note: 'ملاحظة' }), 'بنزين');
