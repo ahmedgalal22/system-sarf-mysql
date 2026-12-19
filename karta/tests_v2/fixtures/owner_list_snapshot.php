@@ -13,7 +13,7 @@ final class OwnerListTestStatement extends PDOStatement {
 }
 $fixture = json_decode(stream_get_contents(STDIN), true, 512, JSON_THROW_ON_ERROR);
 $db = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
-$db->exec('CREATE TABLE vehicle_owners (id INTEGER PRIMARY KEY, username TEXT, name TEXT, phone TEXT, owner_type TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT)');
+$db->exec('CREATE TABLE vehicle_owners (id INTEGER PRIMARY KEY, username TEXT, name TEXT, phone TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT)');
 // Keep BIGINT literals lossless in this portable fixture. Include the *distinct* vehicle owner key.
 $db->exec('CREATE TABLE vehicle_ledger (id INTEGER PRIMARY KEY, username TEXT, client_id TEXT COLLATE RTRIM, client_type TEXT COLLATE NOCASE, vehicle_owner_id TEXT, type TEXT, amount TEXT, date TEXT, applied_at TEXT, created_at TEXT, deleted_at TEXT, is_reversed INTEGER)');
 foreach (['owners' => 'vehicle_owners', 'ledger' => 'vehicle_ledger'] as $key => $table) {

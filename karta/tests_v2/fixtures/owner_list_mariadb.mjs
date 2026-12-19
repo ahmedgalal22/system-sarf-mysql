@@ -31,7 +31,7 @@ const get = async path => {
 const anonymous = await send(new URL('/api/entities/vehicleOwners/list-summary.php', loc), { redirect: 'error' });
 assert.equal(anonymous.status, 401); await anonymous.arrayBuffer();
 for (user of Object.keys(counts)) {
-  const owners = (await ClientRepository.getAllOwners()).filter(o => o.deleted_at === null && o.name && o.owner_type !== 'broker');
+  const owners = (await ClientRepository.getAllOwners()).filter(o => o.deleted_at === null && o.name);
   const reference = [];
   for (const o of owners) {
     const id = String(o.id), { balance, last_transaction_date: date, entry_count } = await FinancialService.getClientBalance(id, 'owner');
@@ -58,7 +58,7 @@ for (user of Object.keys(counts)) {
     const signCases = [signed, subtracted, signed, absoluteDebit, signed, absoluteDebit, [0, 0, 0], [0, 0, 0]];
     signCases.flat().forEach((expected, i) => assert.equal(byId[20 + i], expected));
     assert.equal(actual.length, 42);
-    for (const id of [9, 10, 11, 12]) assert.ok(!(id in byId));
+    for (const id of [9, 11, 12]) assert.ok(!(id in byId));
     const scoped = await get('vehicle-ledger/list.php?client_type=owner&is_reversed=false&client_id=7');
     assert.deepEqual(scoped.map(e => e.client_id).sort(), ['7', '7 ']);
     assert.ok(scoped.every(e => e.username === 'alpha' && e.client_type.toLowerCase() === 'owner'));

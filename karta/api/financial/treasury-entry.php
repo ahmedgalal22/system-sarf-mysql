@@ -156,10 +156,6 @@ if ($submittedEffect === 'owner_deduction' || $submittedRefType === 'owner_deduc
                     $db->rollBack();
                     jsonError('المالك غير موجود أو غير مسموح به', 400);
                 }
-                if (($ownerRow['owner_type'] ?? 'owner') === 'broker') {
-                    $db->rollBack();
-                    jsonError('لا يمكن ربط عملية السلفة بسِمسار', 400);
-                }
                 if (trim((string)($ownerRow['name'] ?? '')) === '') {
                     $db->rollBack();
                     jsonError('بيانات المالك غير صالحة', 400);

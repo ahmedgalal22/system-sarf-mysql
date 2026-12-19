@@ -46,7 +46,7 @@ try {
     $ownerRepo = new VehicleOwnerRepository($db);
     $owner = $ownerRepo->getById($ownerId);
 
-    if (!$owner || ($owner['deleted_at'] ?? null) !== null || ($owner['owner_type'] ?? 'owner') !== 'owner') {
+    if (!$owner || ($owner['deleted_at'] ?? null) !== null) {
         jsonError('صاحب المركبة غير موجود', 404);
     }
     if (($owner['username'] ?? '') !== $authUser['username']) {

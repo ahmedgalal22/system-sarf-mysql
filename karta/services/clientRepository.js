@@ -11,10 +11,8 @@ export const ClientRepository = {
   async getOwnersForUser(username, options = {}) {
     return DBProvider.findByFields('vehicleOwners', { username }, options);
   },
-  async findOwnersByName(name, ownerType = null, options = {}) {
-    const filters = { name };
-    if (ownerType) filters.owner_type = ownerType;
-    return DBProvider.findByFields('vehicleOwners', filters, options);
+  async findOwnersByName(name, options = {}) {
+    return DBProvider.findByFields('vehicleOwners', { name }, options);
   },
   async saveOwner(payload, meta) {
     return DBProvider.save('vehicleOwners', payload, meta);

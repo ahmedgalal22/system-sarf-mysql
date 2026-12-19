@@ -377,7 +377,7 @@ async function createSalfa(username, { client_id, client_type, client_name, amou
 function _resolveOwnerDeductionSelection(clients, personName, selectedOwnerId = null) {
   const cleanName = String(personName || '').trim();
   const list = Array.isArray(clients) ? clients : [];
-  const matches = list.filter(c => c && c.deleted_at == null && c.owner_type !== 'broker' && String(c.name || '').trim() === cleanName);
+  const matches = list.filter(c => c && c.deleted_at == null && String(c.name || '').trim() === cleanName);
 
   if (matches.length === 0) {
     return { status: 'unknown', client_id: null, client_type: null, client_name: cleanName };
@@ -974,10 +974,10 @@ function _openDepositModal() {
 }
 
 async function _openSalfaModal() {
-  // Load vehicle owners list via repository (exclude brokers)
+  // Load vehicle owners list via repository
   const owners = await ClientRepository.getAllOwners();
   const clients = owners
-    .filter(o => o.deleted_at === null && o.name && o.owner_type !== 'broker')
+    .filter(o => o.deleted_at === null && o.name)
     .map(o => ({ id: o.id, type: CLIENT_TYPE.OWNER, name: o.name || '' }));
 
   // ISSUE-7 FIX: Store client list in STATE, not on a DOM node
@@ -1008,10 +1008,10 @@ async function _openSalfaModal() {
 }
 
 async function _openOwnerDeductionModal() {
-  // Load eligible vehicle owners list via repository (exclude deleted owners, empty names, and brokers)
+  // Load eligible vehicle owners list via repository (exclude deleted owners and empty names)
   const owners = await ClientRepository.getAllOwners();
   const clients = owners
-    .filter(o => o.deleted_at === null && String(o.name || '').trim() !== '' && o.owner_type !== 'broker')
+    .filter(o => o.deleted_at === null && String(o.name || '').trim() !== '')
     .map(o => ({ id: o.id, type: CLIENT_TYPE.OWNER, name: o.name || '', phone: o.phone || '' }));
 
   STATE._ownerDeductionClients = clients;
@@ -1047,7 +1047,7 @@ async function _openOwnerDeductionModal() {
 async function _openReceiptAdjModal() {
   const owners = await ClientRepository.getAllOwners();
   const clients = owners
-    .filter(o => o.deleted_at === null && o.name && o.owner_type !== 'broker')
+    .filter(o => o.deleted_at === null && o.name)
     .map(o => ({ id: o.id, type: CLIENT_TYPE.OWNER, name: o.name || '' }));
   STATE._adjClients = clients;
   const options = clients.map(c => `<option value="${_esc(c.name)}" data-id="${c.id}" data-type="${c.type}"></option>`).join('');

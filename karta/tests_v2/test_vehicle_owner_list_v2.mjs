@@ -18,7 +18,7 @@ const { OwnerListRepository } = await import('../services/ownerListRepository.js
 const { loadOwners, attachOwnersPageListeners, notifyReceiptStatusChanged } = await import('../entities.js');
 const { AuthModule } = await import('../auth.js');
 const fixture = fileURLToPath(new URL('./fixtures/owner_list_snapshot.php', import.meta.url));
-const owner = (id, extra = {}) => ({ id, username: 'alpha', name: `Owner ${id}`, phone: null, owner_type: 'owner',
+const owner = (id, extra = {}) => ({ id, username: 'alpha', name: `Owner ${id}`, phone: null,
   created_at: '2026-01-01', updated_at: '2026-07-31', deleted_at: null, ...extra });
 const entry = (id, client, type, amount, extra = {}) => ({ id, username: 'alpha', client_id: String(client), client_type: 'owner',
   vehicle_owner_id: null, type, amount: String(amount), date: '2026-06-10', applied_at: null,
@@ -55,7 +55,7 @@ function network(data, { primary = () => ok(data.summary), counter = () => ok({}
 }
 async function reference(data) {
   // Original eligibility/projection, real unmodified getClientBalance, original stable comparator.
-  const rows = await Promise.all(data.owners.filter(o => o.deleted_at === null && o.name && o.owner_type !== 'broker').map(async o => {
+  const rows = await Promise.all(data.owners.filter(o => o.deleted_at === null && o.name).map(async o => {
     const id = String(o.id);
     const { balance, last_transaction_date } = await FinancialService.getClientBalance(id, 'owner');
     return { id, type: 'owner', name: o.name, phone: o.phone || null, balance,
@@ -111,12 +111,12 @@ test('per-owner cent equivalence for every owner leg, both signs, unknowns, empt
       owners.push(owner(id)); entries.push(entry(id, id, type, c)); expected.push([String(id), Money.toDecimal(effect(c))]);
     }
   }
-  owners.push(owner(51, { name: '0' }), owner(52, { owner_type: 'BROKER', name: ' ' }), owner(53, { name: 'not eligible', owner_type: 'broker' }),
+  owners.push(owner(51, { name: '0' }), owner(52, { name: ' ' }),
     owner(54, { name: '' }), owner(55, { deleted_at: '2026-01-01' }), owner(56, { username: 'beta' }));
   entries.push(entry(100, 52, 'deposit', 10025), entry(101, 52, 'withdraw', 10025),
     entry(102, 51, 'deposit', 300, { username: 'beta' }), entry(103, 51, 'withdraw', 25, { client_type: 'office' }),
     entry(104, 51, 'deposit', 99, { is_reversed: 1 }), entry(105, 51, 'withdraw', 99, { deleted_at: '2026-07-01' }),
-    entry(106, '051', 'deposit', 99999), entry(107, 53, 'deposit', 999, { vehicle_owner_id: '51' }),
+    entry(106, '051', 'deposit', 99999), entry(107, 999, 'deposit', 999, { vehicle_owner_id: '51' }),
     entry(108, null, 'deposit', 900, { client_id: null, vehicle_owner_id: '51' }));
   expected.push(['51', 0], ['52', 0]);
   const data = php(owners, entries); network(data);

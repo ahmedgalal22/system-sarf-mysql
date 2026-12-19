@@ -14,7 +14,6 @@ try {
         'username' => $authUser['username'],
         'name'     => $name,
         'phone'    => sanitizeString($body['phone'] ?? null) ?: null,
-        'owner_type' => sanitizeString($body['owner_type'] ?? null) ?: 'owner',
         'notes'    => sanitizeString($body['notes'] ?? null) ?: null,
     ]);
     bumpVersion(getDB(), 'vehicle_owners');

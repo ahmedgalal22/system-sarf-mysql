@@ -560,8 +560,8 @@ function exportEntitiesExcel(payload, filename) {
  * importEntitiesExcel(file)
  *
  * Parses a vehicle owners Excel file into an { owners } list.
- * Supports both the 2-column format (اسم صاحب المركبة | رقم الهاتف)
- * and legacy 4-column files (ignoring any legacy broker columns).
+ * Supports the 2-column format (اسم صاحب المركبة | رقم الهاتف)
+ * and legacy 4-column files (reading only the vehicle owner columns).
  *
  * Skips empty rows and deduplicates within the file (case-insensitive
  * on trimmed name).

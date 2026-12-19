@@ -47,8 +47,8 @@ def scale_fixture(owner):
                    f"SELECT {start}+n,CONCAT('load-{i}-',n),'{user}','owner','{i}',{kind},{amount},{date},{applied},{wall} "
                    f'FROM (SELECT {n} n FROM {seq}) seq WHERE n<{size}')
 
-    for i in range(501, 506):
-        owner(i, 'volume', name='' if i == 505 else str(i), kind='broker' if i == 504 else 'owner')
+    for i in (501, 502, 503, 505):
+        owner(i, 'volume', name='' if i == 505 else str(i))
         history(i, 'volume', 4096, amount='IF(n=0,9223372036854775807,1)' if i == 502 else '1',
                 date='NULL' if i == 503 else day)
     for user, (i, size) in SCALE.items():
@@ -63,8 +63,8 @@ def scale_fixture(owner):
     for j in range(64):
         i, mode = 700 + j, j % 8
         size = (0, 1, 7, 33, 128, 257, 513, 1024)[mode]
-        # Strict JS eligibility: whitespace is a name; uppercase/trailing spaces are not literal broker.
-        owner(i, 'mixed', name=' ' if mode == 1 else str(i), kind=('broker ', 'BROKER')[j % 2])
+        # Strict JS eligibility: whitespace-only names count as eligible vehicle owners.
+        owner(i, 'mixed', name=' ' if mode == 1 else str(i))
         cents = 'ELT(1+MOD(n DIV 8,3),37,-37,0)'
         if mode in (5, 6):  # overflow late, retain even the earlier small or ignored legs
             cents = f'IF(n={size - 1},9007199254740993,{cents})'
@@ -86,9 +86,9 @@ def fixture(password, writer_password):
     def insert(table, **fields):
         values = ','.join('NULL' if v is None else "'" + str(v).replace("'", "''") + "'" for v in fields.values())
         sql.append(f"INSERT INTO {table} ({','.join(fields)}) VALUES ({values})")
-    def owner(i, user='alpha', name=None, kind='owner', deleted=None):
+    def owner(i, user='alpha', name=None, deleted=None):
         insert('vehicle_owners', id=i, uuid=f'o-{i}', username=user, name=str(i) if name is None else name,
-               owner_type=kind, deleted_at=deleted, created_at=f'2026-01-01 00:00:00.{len(sql):03}')
+               deleted_at=deleted, created_at=f'2026-01-01 00:00:00.{len(sql):03}')
     entry_id = 0
     def leg(client, kind, amount, **patch):
         nonlocal entry_id
@@ -98,7 +98,7 @@ def fixture(password, writer_password):
         insert('vehicle_ledger', **(fields | patch))
     for i in (1, 2, 3, 4, 5, 6, 7, 13, 4294967295):
         owner(i)
-    owner(8, name='0', kind='BROKER'); owner(9, 'beta'); owner(10, kind='broker')
+    owner(8, name='0'); owner(9, 'beta')
     owner(11, deleted='2026-01-02'); owner(12, name='')
     leg(2, 'deposit', 341); leg(2, 'withdraw', 341); leg(3, 'unknown', 50)
     for amount, day in [(2**53, 3), (1, 2), (-2**53, 1)]:
@@ -109,7 +109,7 @@ def fixture(password, writer_password):
                           ('7', {'client_type': 'mandoub'}), ('7', {'is_reversed': 1}), ('7', {'deleted_at': '2026-06-02'}),
                           ('7', {'username': 'beta'}), ('9', {}), ('9', {'client_type': 'office', 'username': 'beta'})]:
         leg(client, 'deposit', 77777, **patch)
-    leg(9, 'withdraw', 123, username='beta'); leg(10, 'deposit', 700); leg(11, 'deposit', 900)
+    leg(9, 'withdraw', 123, username='beta'); leg(11, 'deposit', 900)
     leg(4294967295, 'deposit', 101); leg('04294967295', 'deposit', 999)
     leg(13, 'deposit', 1, applied_at='2026-06-01 20:30:00')
     leg(13, 'unknown', 9, id=4294967295, date=None, applied_at='2026-06-01T18:30:00Z')

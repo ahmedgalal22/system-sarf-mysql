@@ -7,18 +7,16 @@ final class VehicleOwnerListRepository {
     public function __construct(PDO $db) { $this->db = $db; }
 
     // Match the original bound *string* client_id using the ledger column's collation.
-    // For eligibility, by contrast, space-only names count and only byte-exact 'broker'
-    // is excluded. A normal SQL comparison would fold case and/or trailing spaces.
+    // Space-only names count as eligible vehicle owner names.
     private const SCOPED_LEDGER = " FROM vehicle_owners o JOIN vehicle_ledger l ON l.client_id = CAST(o.id AS CHAR)
         WHERE o.username = ? AND o.deleted_at IS NULL AND HEX(o.name) <> ''
-            AND (o.owner_type IS NULL OR HEX(o.owner_type) <> HEX('broker'))
             AND l.username = ? AND l.client_type = 'owner' AND l.deleted_at IS NULL AND l.is_reversed = 0";
 
     public function getForUser(string $username): array {
         $owners = [];
         // Keep the very same input order for stable UI ties, including equal created_at.
         foreach ((new VehicleOwnerRepository($this->db))->getAllByUsername($username) as $o) {
-            if ($o['deleted_at'] !== null || !is_string($o['name']) || $o['name'] === '' || $o['owner_type'] === 'broker') continue;
+            if ($o['deleted_at'] !== null || !is_string($o['name']) || $o['name'] === '') continue;
             $owners[$o['id']] = ['id' => (string)$o['id'], 'name' => $o['name'], 'phone' => $o['phone'],
                 'summary' => ['balance_cents' => 0, 'activity' => null]];
         }

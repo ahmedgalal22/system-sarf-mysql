@@ -114,7 +114,7 @@ async function createOwner(username, payload) {
     throw new Error('اسم صاحب المركبة مطلوب');
   }
 
-  const exists = await ClientRepository.findOwnersByName(name, 'owner');
+  const exists = await ClientRepository.findOwnersByName(name);
   if (exists.length > 0) {
     throw new Error('اسم صاحب المركبة مستخدم بالفعل');
   }
@@ -124,7 +124,6 @@ async function createOwner(username, payload) {
     username,
     name,
     phone: phone || null,
-    owner_type: 'owner',
     notes: notes || null,
   }, { username });
 
@@ -144,10 +143,7 @@ async function updateOwner(username, id, patch) {
 
   if (name !== undefined) {
     if (!name) throw new Error('اسم صاحب المركبة مطلوب');
-    // Scope duplicate check to the same owner_type domain
-    const current = await ClientRepository.getOwnerById(id);
-    const ownerType = current?.owner_type || 'owner';
-    const exists = (await ClientRepository.findOwnersByName(name, ownerType))
+    const exists = (await ClientRepository.findOwnersByName(name))
       .filter(o => String(o.id) !== String(id));
     if (exists.length > 0) {
       throw new Error('الاسم مستخدم بالفعل');
@@ -185,14 +181,14 @@ async function getOwnerById(id, options = {}) {
 async function getClientsByTab(_tab, options = {}) {
   const owners = await ClientRepository.getAllOwners(options);
   return owners
-    .filter(o => o.deleted_at === null && o.owner_type !== 'broker')
+    .filter(o => o.deleted_at === null)
     .map(o => ({ id: String(o.id), type: 'owner', name: o.name || '', phone: o.phone || null }))
     .filter(x => x.name);
 }
 
 async function getClientByType(_type, id, options = {}) {
   const owner = await ClientRepository.getOwnerById(String(id), options);
-  if (!owner || owner.deleted_at !== null || owner.owner_type === 'broker') return null;
+  if (!owner || owner.deleted_at !== null) return null;
   return { id: String(owner.id), type: 'owner', name: owner.name || '', phone: owner.phone || null };
 }
 
@@ -2144,7 +2140,7 @@ async function _handleExportOwnersExcel() {
   try {
     const allOwners = await ClientRepository.getAllOwners();
     const owners = allOwners
-      .filter(o => o.deleted_at === null && o.name && o.owner_type !== 'broker')
+      .filter(o => o.deleted_at === null && o.name)
       .map(o => ({
         name:  String(o.name  || '').trim(),
         phone: String(o.phone || '').trim(),

@@ -1271,7 +1271,7 @@ export async function calculatePendingCustomerBalances(_username, options = {}) 
 
   for (const owner of (allOwners || [])) {
     if (!owner || (owner.deleted_at !== null && owner.deleted_at !== undefined)) continue;
-    if (owner.owner_type === 'broker' || owner.owner_type === 'office' || owner.client_type === 'office') continue;
+    if (owner.client_type === 'office') continue;
     if (!String(owner.name || '').trim()) continue;
     const ownerId = String(owner.id ?? '').trim();
     if (!ownerId || seenCustomerIds.has(ownerId)) continue;

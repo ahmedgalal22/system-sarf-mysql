@@ -29,7 +29,6 @@ class VehicleOwnerRepository {
         $sql = 'SELECT * FROM vehicle_owners WHERE username = :u AND deleted_at IS NULL';
         $params = [':u' => $username];
         if (!empty($filters['name'])) { $sql .= ' AND name = :name'; $params[':name'] = $filters['name']; }
-        if (!empty($filters['owner_type'])) { $sql .= ' AND owner_type = :owner_type'; $params[':owner_type'] = $filters['owner_type']; }
         $sql .= ' ORDER BY created_at DESC';
         $stmt = $this->db->prepare($sql);
         $stmt->execute($params);
@@ -38,15 +37,14 @@ class VehicleOwnerRepository {
 
     public function create(array $data): array {
         $stmt = $this->db->prepare(
-            'INSERT INTO vehicle_owners (uuid, username, name, phone, owner_type, notes, created_by, created_at, updated_at)
-             VALUES (:uuid, :username, :name, :phone, :owner_type, :notes, :created_by, NOW(3), NOW(3))'
+            'INSERT INTO vehicle_owners (uuid, username, name, phone, notes, created_by, created_at, updated_at)
+             VALUES (:uuid, :username, :name, :phone, :notes, :created_by, NOW(3), NOW(3))'
         );
         $stmt->execute([
             ':uuid'       => $data['uuid'] ?? $this->generateUUID(),
             ':username'   => $data['username'],
             ':name'       => $data['name'],
             ':phone'      => $data['phone'] ?? null,
-            ':owner_type' => $data['owner_type'] ?? 'owner',
             ':notes'      => $data['notes'] ?? null,
             ':created_by' => $data['username'],
         ]);
@@ -58,7 +56,7 @@ class VehicleOwnerRepository {
             $cur = $this->getById($id);
             if ($cur && $cur['updated_at'] !== $expectedUpdatedAt) return null;
         }
-        $allowed = ['name','phone','owner_type','notes'];
+        $allowed = ['name','phone','notes'];
         $fields = []; $params = [':id' => $id, ':updated_by' => $username];
         foreach ($allowed as $f) {
             if (array_key_exists($f, $patch)) { $fields[] = "`{$f}` = :{$f}"; $params[":{$f}"] = $patch[$f]; }

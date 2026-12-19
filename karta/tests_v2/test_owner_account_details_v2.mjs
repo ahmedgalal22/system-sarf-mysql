@@ -357,7 +357,6 @@ function resetMockServer() {
       username: 'admin',
       name: 'الحاج محمود سعيد',
       phone: '01011112222',
-      owner_type: 'owner',
       deleted_at: null,
       created_at: '2026-06-01 10:00:00',
       updated_at: '2026-06-01 10:00:00',
@@ -368,7 +367,6 @@ function resetMockServer() {
       username: 'admin',
       name: 'شركة النيل للنقل',
       phone: '01033334444',
-      owner_type: 'owner',
       deleted_at: null,
       created_at: '2026-06-02 10:00:00',
       updated_at: '2026-06-02 10:00:00',
@@ -379,7 +377,6 @@ function resetMockServer() {
       username: 'other_user',
       name: 'مالك مستخدم آخر',
       phone: '01099998888',
-      owner_type: 'owner',
       deleted_at: null,
       created_at: '2026-06-03 10:00:00',
       updated_at: '2026-06-03 10:00:00',
@@ -485,7 +482,7 @@ globalThis.fetch = async (url, options = {}) => {
     const parsedUrl = new URL(u, 'http://localhost');
     const ownerId = Number(parsedUrl.searchParams.get('owner_id') || 0);
     const owner = mockOwners.find(
-      (o) => o.id === ownerId && o.deleted_at === null && o.owner_type === 'owner'
+      (o) => o.id === ownerId && o.deleted_at === null
     );
     if (!owner) return respond({ success: false, message: 'صاحب المركبة غير موجود' }, 404);
     if (owner.username !== currentSessionUser) {
@@ -500,7 +497,7 @@ globalThis.fetch = async (url, options = {}) => {
   if (u.includes('/entities/owner-account-details/create.php') && method === 'POST') {
     const ownerId = Number(bodyObj?.owner_id || 0);
     const owner = mockOwners.find(
-      (o) => o.id === ownerId && o.deleted_at === null && o.owner_type === 'owner'
+      (o) => o.id === ownerId && o.deleted_at === null
     );
     if (!owner) return respond({ success: false, message: 'صاحب المركبة غير موجود' }, 404);
     if (owner.username !== currentSessionUser) {
@@ -574,8 +571,7 @@ globalThis.fetch = async (url, options = {}) => {
     const owner = mockOwners.find(
       (o) =>
         o.id === Number(existing.owner_id) &&
-        o.deleted_at === null &&
-        o.owner_type === 'owner'
+        o.deleted_at === null
     );
     if (!owner) {
       return respond({ success: false, message: 'صاحب المركبة غير موجود' }, 404);
@@ -1221,7 +1217,8 @@ test('10. Backend delete ownership enforcement, owner-switch isolation, and fina
   assert.ok(deletePhp.includes('$repo->getById($id)'));
   assert.ok(deletePhp.includes('$authUser[\'username\']'));
   assert.ok(deletePhp.includes('$ownerRepo->getById((int) $existing[\'owner_id\'])'));
-  assert.ok(deletePhp.includes("($owner['owner_type'] ?? 'owner') !== 'owner'"));
+  assert.ok(deletePhp.includes("(!$owner || ($owner['deleted_at'] ?? null) !== null)"));
+  assert.ok(!deletePhp.includes('owner_type'));
   assert.ok(deletePhp.includes("bumpVersion($db, 'owner_account_details')"));
   assert.ok(repoPhp.includes('DELETE FROM owner_account_details'));
   assert.ok(repoPhp.includes('WHERE id = :id AND username = :username'));

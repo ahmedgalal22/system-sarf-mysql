@@ -3,7 +3,7 @@
  *
  * Verifies the independent treasury deduction operation ("سلفة" / owner_deduction):
  *   1. Real TreasuryService.createOwnerDeduction / editEntry / deleteEntry / getSummary / getEntries
- *   2. Real resolveOwnerDeductionSelection (exact match, no partial match, broker/deleted exclusion,
+ *   2. Real resolveOwnerDeductionSelection (exact match, no partial match, deleted exclusion,
  *      duplicate owner name ambiguity & safe ID disambiguation)
  *   3. Server endpoint contract & SQLite transaction rollback simulation
  *   4. Isolation from existing salfa logic, totals, tabs, and modal state
@@ -78,13 +78,12 @@ function withMockedDeps(overrides, fn) {
     });
 }
 
-test('1. resolveOwnerDeductionSelection enforces exact matching, excludes brokers/deleted, and disambiguates duplicates', () => {
+test('1. resolveOwnerDeductionSelection enforces exact matching, excludes deleted owners, and disambiguates duplicates', () => {
   const clients = [
-    { id: 1, name: 'أحمد علي', phone: '0101', owner_type: 'owner', deleted_at: null },
-    { id: 2, name: 'محمد حسن', phone: '0102', owner_type: 'owner', deleted_at: null },
-    { id: 3, name: 'محمد حسن', phone: '0103', owner_type: 'owner', deleted_at: null },
-    { id: 4, name: 'سمسار تجربة', phone: '0104', owner_type: 'broker', deleted_at: null },
-    { id: 5, name: 'مالك محذوف', phone: '0105', owner_type: 'owner', deleted_at: '2026-01-01' },
+    { id: 1, name: 'أحمد علي', phone: '0101', deleted_at: null },
+    { id: 2, name: 'محمد حسن', phone: '0102', deleted_at: null },
+    { id: 3, name: 'محمد حسن', phone: '0103', deleted_at: null },
+    { id: 5, name: 'مالك محذوف', phone: '0105', deleted_at: '2026-01-01' },
   ];
 
   // Single exact match → Case A
@@ -103,8 +102,7 @@ test('1. resolveOwnerDeductionSelection enforces exact matching, excludes broker
     client_name: 'أحمد',
   });
 
-  // Broker and deleted owners must NOT match → Case B
-  assert.deepEqual(resolveOwnerDeductionSelection(clients, 'سمسار تجربة').status, 'unknown');
+  // Deleted owners must NOT match → Case B
   assert.deepEqual(resolveOwnerDeductionSelection(clients, 'مالك محذوف').status, 'unknown');
 
   // Duplicate exact names without explicit ID → ambiguous (never silently pick first!)
@@ -265,7 +263,7 @@ test('3. getSummary, getEntries, editEntry, and deleteEntry treat owner_deductio
 test('4. In-memory SQLite transaction simulation verifies balances, linked edits/reversals, and rollback on failure', () => {
   const db = new DatabaseSync(':memory:');
   db.exec(`
-    CREATE TABLE vehicle_owners (id INTEGER PRIMARY KEY, username TEXT, name TEXT, owner_type TEXT, deleted_at TEXT);
+    CREATE TABLE vehicle_owners (id INTEGER PRIMARY KEY, username TEXT, name TEXT, deleted_at TEXT);
     CREATE TABLE treasury (
       id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, type TEXT, effect TEXT, account_type TEXT,
       amount INTEGER, reference_type TEXT, reference_id TEXT, client_id TEXT, client_type TEXT, client_name TEXT,
@@ -278,8 +276,7 @@ test('4. In-memory SQLite transaction simulation verifies balances, linked edits
     );
   `);
 
-  db.prepare(`INSERT INTO vehicle_owners VALUES (10, 'u1', 'أحمد علي', 'owner', NULL)`).run();
-  db.prepare(`INSERT INTO vehicle_owners VALUES (11, 'u1', 'سمسار', 'broker', NULL)`).run();
+  db.prepare(`INSERT INTO vehicle_owners VALUES (10, 'u1', 'أحمد علي', NULL)`).run();
   db.prepare(`INSERT INTO treasury (username, type, effect, account_type, amount, date, note) VALUES ('u1', 'deposit', 'capital_deposit', 'cash', 100000, '2026-12-19', 'init')`).run();
   db.prepare(`INSERT INTO vehicle_ledger (username, client_id, client_type, client_name, type, effect, amount, reference_type, reference_id, date, note) VALUES ('u1', '10', 'owner', 'أحمد علي', 'deposit', 'receipt_total', 50000, 'receipt', 'rec-1', '2026-12-19', 'init')`).run();
 
@@ -302,7 +299,7 @@ test('4. In-memory SQLite transaction simulation verifies balances, linked edits
 
   assert.equal(treasuryBalance('u1'), 84450);
   assert.equal(ownerBalance('u1', 10), 37450);
-  assert.equal(db.prepare(`SELECT COUNT(*) AS c FROM vehicle_owners`).get().c, 2);
+  assert.equal(db.prepare(`SELECT COUNT(*) AS c FROM vehicle_owners`).get().c, 1);
   assert.equal(db.prepare(`SELECT COUNT(*) AS c FROM vehicle_ledger WHERE reference_id='od-B'`).get().c, 0);
 
   // Rollback simulation: failure during ledger write rolls back treasury write
@@ -361,7 +358,7 @@ test('5. Static isolation checks confirm dedicated UI/API wiring and untouched s
   assert.match(treasuryJs, /async function _saveSalfa\(/);
   assert.match(entryPhp, /if \(\$effect === 'salfa' && \$clientId\)/);
   assert.match(entryPhp, /\$submittedEffect === 'owner_deduction' \|\| \$submittedRefType === 'owner_deduction'/);
-  assert.match(entryPhp, /owner_type'] \?\? 'owner'\) === 'broker'/);
+  assert.doesNotMatch(entryPhp, /owner_type|broker/i);
   assert.match(entryPhp, /SELECT \* FROM vehicle_owners WHERE id = :id AND username = :u AND deleted_at IS NULL LIMIT 1 FOR UPDATE/);
   assert.match(editPhp, /\$isSalfaWithClient = \(\$existing\['effect'\] \?\? ''\) === 'salfa'/);
   assert.match(editPhp, /getActiveByReferenceForUser\(\$username, \$refId, 'owner_deduction', true\)/);

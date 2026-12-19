@@ -1423,9 +1423,9 @@ async function _receiptPopulateClientVehicles() {
 }
 
 async function loadClientsList(options = {}) {
-  // Vehicle owners only (exclude brokers)
+  // Vehicle owners only
   const allOwners = (await OwnersModule.getAllOwners(options))
-    .filter(o => o.deleted_at === null && o.owner_type !== 'broker')
+    .filter(o => o.deleted_at === null)
     .map(o => ({
       id: String(o.id),
       type: 'owner',
