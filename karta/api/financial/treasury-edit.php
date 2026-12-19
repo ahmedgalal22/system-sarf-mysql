@@ -52,6 +52,96 @@ try {
             $db->rollBack();
             jsonError('لا يمكن تحويل حركة الخزنة إلى حركة مرتبطة بحالة صرف أو دفع إيصال', 400);
         }
+
+        // ─── Isolated branch: Independent Owner Deduction (خصم) ───────────────
+        if (($existing['effect'] ?? '') === 'owner_deduction') {
+            if (intval($existing['is_reversed'] ?? 0) === 1) {
+                $db->rollBack();
+                jsonError('لا يمكن تعديل عملية خصم محذوفة', 409);
+            }
+            if (array_key_exists('effect', $body) && $body['effect'] !== 'owner_deduction') {
+                $db->rollBack();
+                jsonError('لا يمكن تغيير نوع عملية الخصم', 400);
+            }
+            if (array_key_exists('type', $body) && $body['type'] !== 'withdraw') {
+                $db->rollBack();
+                jsonError('لا يمكن تغيير اتجاه عملية الخصم', 400);
+            }
+
+            $deductionPatch = [];
+            if (array_key_exists('amount', $body)) {
+                $rawAmount = $body['amount'];
+                $isStrictInt = is_int($rawAmount) || (is_string($rawAmount) && preg_match('/^\d+$/', $rawAmount) === 1);
+                $amountCents = $isStrictInt ? intval($rawAmount) : 0;
+                if (!$isStrictInt || $amountCents <= 0) {
+                    $db->rollBack();
+                    jsonError('المبلغ يجب أن يكون عددًا صحيحًا أكبر من صفر بالقروش', 400);
+                }
+                $deductionPatch['amount'] = $amountCents;
+            }
+            if (array_key_exists('date', $body)) {
+                $date = trim((string)($body['date'] ?? ''));
+                if ($date === '' || preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $date, $dm) !== 1
+                    || !checkdate(intval($dm[2]), intval($dm[3]), intval($dm[1]))
+                ) {
+                    $db->rollBack();
+                    jsonError('التاريخ غير صالح أو مطلوب', 400);
+                }
+                $deductionPatch['date'] = $date;
+            }
+            if (array_key_exists('note', $body)) {
+                $rawNote = trim((string)($body['note'] ?? ''));
+                $deductionPatch['note'] = $rawNote !== '' ? $rawNote : 'خصم';
+            }
+
+            $isOwnerDeductionWithOwner = !empty($existing['client_id']) && ($existing['client_type'] ?? '') === 'owner';
+            $linkedLedger = null;
+            if ($isOwnerDeductionWithOwner) {
+                $refId = (string)($existing['reference_id'] ?? '');
+                if ($refId === '' || ($existing['reference_type'] ?? '') !== 'owner_deduction') {
+                    $db->rollBack();
+                    jsonError('بيانات مرجع الخصم غير متسقة', 409);
+                }
+                $activeLedgers = $ledgerRepo->getActiveByReferenceForUser($username, $refId, 'owner_deduction', true);
+                if (count($activeLedgers) !== 1) {
+                    $db->rollBack();
+                    jsonError('تعذر العثور على قيد الدفتر الوحيد المرتبط بعملية الخصم', 409);
+                }
+                $linkedLedger = $activeLedgers[0];
+            }
+
+            $updated = $treasuryRepo->update($id, $deductionPatch, $username);
+
+            if ($isOwnerDeductionWithOwner && $linkedLedger) {
+                $ledgerPatch = [];
+                if (array_key_exists('amount', $deductionPatch)) $ledgerPatch['amount'] = $deductionPatch['amount'];
+                if (array_key_exists('date', $deductionPatch)) $ledgerPatch['date'] = $deductionPatch['date'];
+                if (array_key_exists('note', $deductionPatch)) {
+                    $tNote = $deductionPatch['note'];
+                    $ledgerPatch['note'] = ($tNote === '' || $tNote === 'خصم')
+                        ? 'خصم'
+                        : (strpos($tNote, 'خصم — ') === 0 ? $tNote : 'خصم — ' . $tNote);
+                }
+                if (!empty($ledgerPatch)) {
+                    $ledgerUpdated = $ledgerRepo->update(intval($linkedLedger['id']), $ledgerPatch, $username);
+                    if (!$ledgerUpdated) {
+                        $db->rollBack();
+                        jsonError('فشل تحديث قيد الدفتر المرتبط بعملية الخصم', 409);
+                    }
+                }
+            }
+
+            $bumps = ['treasury'];
+            if ($isOwnerDeductionWithOwner) $bumps[] = 'vehicle_ledger';
+            bumpVersions($db, $bumps);
+            $db->commit();
+            jsonSuccess($updated, 'تم التحديث بنجاح');
+        }
+        if (array_key_exists('effect', $patch) && $patch['effect'] === 'owner_deduction') {
+            $db->rollBack();
+            jsonError('لا يمكن تحويل حركة الخزنة إلى عملية خصم', 400);
+        }
+
         $updated = $treasuryRepo->update($id, $patch, $username);
 
         // Update linked ledger entries if this is a salfa with client

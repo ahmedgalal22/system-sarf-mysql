@@ -6,6 +6,7 @@
  *   capital_deposit    ← إيداع رأس مال
  *   receipt_payout     ← صرف كارتة
  *   salfa              ← سلفة لصاحب مركبة/شخص آخر
+ *   owner_deduction    ← خصم
  *   expense            ← مصروف
  *   salary             ← مرتب
  *   receipt_adjustment ← فرق تعديل نموذج
@@ -86,6 +87,7 @@ const TREASURY_EFFECT = Object.freeze({
   RECEIPT_PAYOUT    : 'receipt_payout',
   ROW_DISBURSEMENT  : 'row_disbursement',
   SALFA             : 'salfa',
+  OWNER_DEDUCTION   : 'owner_deduction',
   EXPENSE           : 'expense',
   SALARY            : 'salary',
   BOLSA_DEDUCTION   : 'bolsa_deduction',
@@ -101,6 +103,7 @@ const TREASURY_EFFECT = Object.freeze({
 const TREASURY_EDITABLE_EFFECTS = Object.freeze([
   TREASURY_EFFECT.CAPITAL_DEPOSIT,
   TREASURY_EFFECT.SALFA,
+  TREASURY_EFFECT.OWNER_DEDUCTION,
   TREASURY_EFFECT.EXPENSE,
   TREASURY_EFFECT.SALARY,
 ]);
@@ -137,11 +140,12 @@ const ACCOUNT_TYPE = Object.freeze({
 });
 
 const REFERENCE_TYPE = Object.freeze({
-  RECEIPT : 'receipt',
-  SALFA   : 'salfa',
-  CAPITAL : 'capital',
-  EXPENSE : 'expense',
-  SALARY  : 'salary',
+  RECEIPT         : 'receipt',
+  SALFA           : 'salfa',
+  OWNER_DEDUCTION : 'owner_deduction',
+  CAPITAL         : 'capital',
+  EXPENSE         : 'expense',
+  SALARY          : 'salary',
 });
 
 const CLIENT_TYPE = Object.freeze({
@@ -214,6 +218,7 @@ function _effectLabel(effect) {
     case EFFECTS.RECEIPT_PAYOUT:    return 'صرف كارتة';
     case EFFECTS.ROW_DISBURSEMENT:  return 'صرف كارتة مكتب';
     case EFFECTS.SALFA:             return 'سلفة';
+    case EFFECTS.OWNER_DEDUCTION:   return 'خصم';
     case EFFECTS.EXPENSE:           return 'مصروف';
     case EFFECTS.SALARY:            return 'مرتب';
     case EFFECTS.RECEIPT_ADJUSTMENT:return 'فرق تعديل نموذج';
@@ -346,6 +351,117 @@ async function createSalfa(username, { client_id, client_type, client_name, amou
     ledger_op: ledgerOp?.payload || null,
   });
   if (!apiRes.success) throw new Error(apiRes.message || 'فشل العملية');
+
+  window.dispatchEvent(new CustomEvent(DOMAIN_EVENT.TREASURY_CHANGED));
+  return Money.decimalizeRecord(apiRes.data.treasury);
+}
+
+/**
+ * Resolve the entered person name for an independent deduction (خصم).
+ * Matches eligible owners by EXACT trimmed name only (never partial match).
+ * Returns:
+ *   - { status: 'unknown', client_id: null, client_type: null, client_name }
+ *   - { status: 'matched', client_id, client_type: 'owner', client_name }
+ *   - { status: 'ambiguous', matches }
+ */
+function _resolveOwnerDeductionSelection(clients, personName, selectedOwnerId = null) {
+  const cleanName = String(personName || '').trim();
+  const list = Array.isArray(clients) ? clients : [];
+  const matches = list.filter(c => c && c.deleted_at == null && c.owner_type !== 'broker' && String(c.name || '').trim() === cleanName);
+
+  if (matches.length === 0) {
+    return { status: 'unknown', client_id: null, client_type: null, client_name: cleanName };
+  }
+  if (matches.length === 1) {
+    return {
+      status: 'matched',
+      client_id: String(matches[0].id),
+      client_type: CLIENT_TYPE.OWNER,
+      client_name: matches[0].name,
+    };
+  }
+  if (selectedOwnerId !== null && selectedOwnerId !== undefined && String(selectedOwnerId).trim() !== '') {
+    const chosen = matches.find(c => String(c.id) === String(selectedOwnerId).trim());
+    if (chosen) {
+      return {
+        status: 'matched',
+        client_id: String(chosen.id),
+        client_type: CLIENT_TYPE.OWNER,
+        client_name: chosen.name,
+      };
+    }
+  }
+  return { status: 'ambiguous', matches };
+}
+
+/**
+ * Create an independent owner deduction (خصم).
+ * Completely separate from salfa — never touches receipt allocations or salfa totals.
+ *   Case A: Existing eligible owner → treasury withdraw + linked vehicle_ledger withdraw (atomic).
+ *   Case B: Unknown typed name → treasury withdraw only (no ledger entry, no owner created).
+ */
+async function createOwnerDeduction(username, { client_id, client_type, client_name, amount, date, note }) {
+  if (!username) throw new Error('[Treasury] username required');
+  const cents = Money.toCents(amount);
+  if (cents <= 0) throw new Error('❌ المبلغ يجب أن يكون أكبر من صفر');
+  const isoDate = date || _todayISO();
+  const cleanName = String(client_name || '').trim();
+  if (!cleanName) throw new Error('❌ الشخص مطلوب');
+
+  const isMatchedOwner = Boolean(client_id && client_type === CLIENT_TYPE.OWNER);
+  if (client_id && !isMatchedOwner) {
+    throw new Error('❌ نوع العميل غير صالح لعملية الخصم');
+  }
+
+  const refId = _uuid();
+  const now = _nowISO();
+  const rawNote = String(note || '').trim();
+  const treasuryNote = rawNote || 'خصم';
+  const ledgerNote = (!rawNote || rawNote === 'خصم')
+    ? 'خصم'
+    : (rawNote.startsWith('خصم — ') ? rawNote : `خصم — ${rawNote}`);
+
+  const treasuryPayload = {
+    username,
+    type: TREASURY_ENTRY_TYPE.WITHDRAW,
+    effect: EFFECTS.OWNER_DEDUCTION,
+    amount: cents,
+    account_type: ACCOUNT_TYPE.CASH,
+    reference_type: REFERENCE_TYPE.OWNER_DEDUCTION,
+    reference_id: refId,
+    client_id: isMatchedOwner ? String(client_id) : null,
+    client_type: isMatchedOwner ? CLIENT_TYPE.OWNER : null,
+    client_name: cleanName,
+    date: isoDate,
+    applied_at: now,
+    description: 'خصم',
+    is_reversed: false,
+    note: treasuryNote,
+  };
+
+  const ledgerOp = isMatchedOwner ? {
+    username,
+    client_id: String(client_id),
+    client_type: CLIENT_TYPE.OWNER,
+    client_name: cleanName,
+    vehicle_id: null,
+    vehicle_plate: null,
+    type: LEDGER_ENTRY_TYPE.WITHDRAW,
+    effect: EFFECTS.OWNER_DEDUCTION,
+    amount: cents,
+    reference_type: REFERENCE_TYPE.OWNER_DEDUCTION,
+    reference_id: refId,
+    date: isoDate,
+    applied_at: now,
+    is_reversed: false,
+    note: ledgerNote,
+  } : null;
+
+  const apiRes = await ApiClient.post('/financial/treasury-entry.php', {
+    ...treasuryPayload,
+    ledger_op: ledgerOp,
+  });
+  if (!apiRes.success) throw new Error(apiRes.message || 'فشل حفظ الخصم');
 
   window.dispatchEvent(new CustomEvent(DOMAIN_EVENT.TREASURY_CHANGED));
   return Money.decimalizeRecord(apiRes.data.treasury);
@@ -545,6 +661,7 @@ async function getEntries(username, filters = null, options = {}) {
 const TreasuryService = Object.freeze({
   depositCapital,
   createSalfa,
+  createOwnerDeduction,
   createExpense,
   editEntry,
   deleteEntry,
@@ -564,6 +681,7 @@ const STATE = {
   search: { all: '', payouts: '', expenses: '' },
   typeSearch: { all: '', payouts: '', expenses: '' },
   _salfaClients: [],       // ISSUE-7 FIX: client list stored in state, not on DOM node
+  _ownerDeductionClients: [], // Dedicated owner list for independent خصم modal
   _shellRendered: false,   // ISSUE-1 FIX: idempotent shell rendering
 };
 
@@ -629,6 +747,7 @@ function _renderShell() {
       <div class="flex flex-wrap gap-2 mb-6">
         <button type="button" data-action="treasury-deposit" class="btn btn-success btn-sm">➕ إيداع رأس مال</button>
         <button type="button" data-action="treasury-salfa" class="btn btn-primary btn-sm">💰 سلفة</button>
+        <button type="button" data-action="treasury-owner-deduction" class="btn btn-sm" style="background:linear-gradient(135deg,#b45309,#d97706);color:#fff;border:none;font-weight:700;">➖ خصم</button>
         <button type="button" data-action="treasury-expense" class="btn btn-secondary btn-sm">📦 مصروف / مرتب</button>
         <button type="button" data-action="treasury-receipt-adj" class="btn btn-sm" style="background:linear-gradient(135deg,#7c3aed,#a855f7);color:#fff;border:none;font-weight:700;">📋 فرق تعديل نموذج</button>
       </div>
@@ -876,6 +995,43 @@ async function _openSalfaModal() {
   `);
 }
 
+async function _openOwnerDeductionModal() {
+  // Load eligible vehicle owners list via repository (exclude deleted owners, empty names, and brokers)
+  const owners = await ClientRepository.getAllOwners();
+  const clients = owners
+    .filter(o => o.deleted_at === null && String(o.name || '').trim() !== '' && o.owner_type !== 'broker')
+    .map(o => ({ id: o.id, type: CLIENT_TYPE.OWNER, name: o.name || '', phone: o.phone || '' }));
+
+  STATE._ownerDeductionClients = clients;
+
+  const options = clients.map(c => `<option value="${_esc(c.name)}">${_esc(c.phone ? `${c.name} — #${c.id} (${c.phone})` : `${c.name} — #${c.id}`)}</option>`).join('');
+
+  _openModal('خصم', `
+    <div class="form-group mb-0">
+      <label class="label mb-1" for="tOwnerDeductionPerson">الشخص</label>
+      <input id="tOwnerDeductionPerson" type="text" list="tOwnerDeductionClientsList" class="input input-sm" placeholder="اختر من القائمة أو اكتب اسم">
+      <datalist id="tOwnerDeductionClientsList">${options}</datalist>
+    </div>
+    <div id="tOwnerDeductionDisambigWrap" class="form-group mb-0 hidden">
+      <label class="label mb-1" for="tOwnerDeductionOwnerChoice">يوجد أكثر من مالك بنفس الاسم — اختر المالك المطلوب</label>
+      <select id="tOwnerDeductionOwnerChoice" class="input input-sm"></select>
+    </div>
+    <div class="form-group mb-0">
+      <label class="label mb-1" for="tOwnerDeductionAmount">المبلغ</label>
+      <input id="tOwnerDeductionAmount" type="number" min="0" step="0.01" class="input input-sm" placeholder="0.00">
+    </div>
+    <div class="form-group mb-0">
+      <label class="label mb-1" for="tOwnerDeductionDate">التاريخ</label>
+      <input id="tOwnerDeductionDate" type="date" class="input input-sm" value="${_todayISO()}">
+    </div>
+    <div class="form-group mb-0">
+      <label class="label mb-1" for="tOwnerDeductionNote">الملاحظة</label>
+      <input id="tOwnerDeductionNote" type="text" class="input input-sm" placeholder="اختياري">
+    </div>
+    <button type="button" data-action="treasury-save-owner-deduction" class="btn btn-primary btn-full mt-2">حفظ</button>
+  `);
+}
+
 async function _openReceiptAdjModal() {
   const owners = await ClientRepository.getAllOwners();
   const clients = owners
@@ -1004,6 +1160,68 @@ async function _saveSalfa() {
     _suppressEventRefresh = true;
     await TreasuryService.createSalfa(_currentUsername(), {
       client_id, client_type, client_name, amount, date, note,
+    });
+    _suppressEventRefresh = false;
+    _closeModal();
+    await _refreshPage();
+  } catch (err) {
+    _showModalError(err.message || '❌ حدث خطأ');
+  } finally {
+    _suppressEventRefresh = false;
+    _isSavingTreasury = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function _saveOwnerDeduction() {
+  if (_isSavingTreasury) return;
+  _isSavingTreasury = true;
+  const btn = document.querySelector('[data-action="treasury-save-owner-deduction"]');
+  if (btn) btn.disabled = true;
+  try {
+    const personName = _modalVal('tOwnerDeductionPerson');
+    const rawAmount = parseFloat(_modalVal('tOwnerDeductionAmount'));
+    const cents = Money.toCents(rawAmount);
+    const date = _modalVal('tOwnerDeductionDate');
+    const note = _modalVal('tOwnerDeductionNote');
+
+    if (!personName) { _showModalError('❌ الشخص مطلوب'); return; }
+    if (!Number.isFinite(rawAmount) || cents <= 0) { _showModalError('❌ المبلغ يجب أن يكون أكبر من صفر'); return; }
+    if (!date) { _showModalError('❌ التاريخ مطلوب'); return; }
+
+    const disambigWrap = document.getElementById('tOwnerDeductionDisambigWrap');
+    const disambigSelect = document.getElementById('tOwnerDeductionOwnerChoice');
+    const selectedOwnerId = (disambigWrap && !disambigWrap.classList.contains('hidden'))
+      ? (disambigSelect?.value || null)
+      : null;
+
+    const resolution = _resolveOwnerDeductionSelection(
+      STATE._ownerDeductionClients || [],
+      personName,
+      selectedOwnerId
+    );
+
+    if (resolution.status === 'ambiguous') {
+      if (disambigSelect && disambigWrap) {
+        const opts = resolution.matches.map(m => {
+          const desc = m.phone ? `${m.name} — رقم #${m.id} (${m.phone})` : `${m.name} — رقم #${m.id}`;
+          return `<option value="${_esc(m.id)}">${_esc(desc)}</option>`;
+        }).join('');
+        disambigSelect.innerHTML = `<option value="">— اختر المالك بدقة —</option>${opts}`;
+        disambigWrap.classList.remove('hidden');
+      }
+      _showModalError('❌ يوجد أكثر من مالك بنفس الاسم؛ يرجى تحديد المالك المطلوب بدقة');
+      return;
+    }
+
+    _suppressEventRefresh = true;
+    await TreasuryService.createOwnerDeduction(_currentUsername(), {
+      client_id: resolution.client_id,
+      client_type: resolution.client_type,
+      client_name: resolution.client_name,
+      amount: rawAmount,
+      date,
+      note,
     });
     _suppressEventRefresh = false;
     _closeModal();
@@ -1398,6 +1616,16 @@ function attachTreasuryListeners() {
       return;
     }
 
+    // Independent Owner Deduction (خصم)
+    if (e.target.closest('[data-action="treasury-owner-deduction"]')) {
+      await _openOwnerDeductionModal();
+      return;
+    }
+    if (e.target.closest('[data-action="treasury-save-owner-deduction"]')) {
+      await _saveOwnerDeduction();
+      return;
+    }
+
     // Receipt Adjustment
     if (e.target.closest('[data-action="treasury-receipt-adj"]')) {
       await _openReceiptAdjModal();
@@ -1569,6 +1797,14 @@ function attachTreasuryListeners() {
     if (e.target.id === 'treasuryTypeSearch' || e.target.dataset?.filter === 'treasury-type-search') {
       STATE.typeSearch[STATE.tab] = e.target.value;
       _refreshPage();
+      return;
+    }
+
+    if (e.target.id === 'tOwnerDeductionPerson') {
+      const disambigWrap = document.getElementById('tOwnerDeductionDisambigWrap');
+      const disambigSelect = document.getElementById('tOwnerDeductionOwnerChoice');
+      if (disambigWrap) disambigWrap.classList.add('hidden');
+      if (disambigSelect) disambigSelect.innerHTML = '';
     }
   });
 
@@ -1607,4 +1843,4 @@ function initTreasuryPage() {
 // Export
 // ═══════════════════════════════════════════════════════════════════════════════
 
-export { TreasuryService, initTreasuryPage, attachTreasuryListeners };
+export { TreasuryService, initTreasuryPage, attachTreasuryListeners, _resolveOwnerDeductionSelection as resolveOwnerDeductionSelection };

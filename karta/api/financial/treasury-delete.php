@@ -43,6 +43,49 @@ try {
             jsonError('لا يمكن حذف حركة خزنة مرتبطة بحالة صرف أو دفع إيصال من شاشة الخزنة مباشرة', 409);
         }
 
+        // ─── Isolated branch: Independent Owner Deduction (خصم) ───────────────
+        if (($existing['effect'] ?? '') === 'owner_deduction') {
+            if (intval($existing['is_reversed'] ?? 0) === 1) {
+                $db->rollBack();
+                jsonError('تم حذف عملية الخصم هذه بالفعل', 409);
+            }
+            $isOwnerDeductionWithOwner = !empty($existing['client_id']) && ($existing['client_type'] ?? '') === 'owner';
+            if ($isOwnerDeductionWithOwner) {
+                $refId = (string)($existing['reference_id'] ?? '');
+                if ($refId === '' || ($existing['reference_type'] ?? '') !== 'owner_deduction') {
+                    $db->rollBack();
+                    jsonError('بيانات مرجع الخصم غير متسقة', 409);
+                }
+                $activeLedgers = $ledgerRepo->getActiveByReferenceForUser($username, $refId, 'owner_deduction', true);
+                if (count($activeLedgers) !== 1) {
+                    $db->rollBack();
+                    jsonError('تعذر العثور على قيد الدفتر الوحيد المرتبط بعملية الخصم', 409);
+                }
+            }
+
+            // Reverse the treasury entry
+            $treasuryRepo->update($id, [
+                'is_reversed' => 1,
+                'reversed_at' => nowEgypt(),
+                'reversed_by' => $username,
+            ], $username);
+
+            // Reverse ONLY the linked owner_deduction ledger entry scoped to username + refId + refType
+            if ($isOwnerDeductionWithOwner) {
+                $reversedCount = $ledgerRepo->reverseByReferenceForUser($username, (string)$existing['reference_id'], 'owner_deduction');
+                if ($reversedCount !== 1) {
+                    $db->rollBack();
+                    jsonError('فشل عكس قيد الدفتر المرتبط بعملية الخصم', 409);
+                }
+            }
+
+            $bumps = ['treasury'];
+            if ($isOwnerDeductionWithOwner) $bumps[] = 'vehicle_ledger';
+            bumpVersions($db, $bumps);
+            $db->commit();
+            jsonSuccess(['id' => $id], 'تم الحذف بنجاح');
+        }
+
         // Reverse the treasury entry
         $treasuryRepo->update($id, [
             'is_reversed' => 1,
