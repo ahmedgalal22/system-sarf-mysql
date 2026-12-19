@@ -218,7 +218,7 @@ function _effectLabel(effect) {
     case EFFECTS.RECEIPT_PAYOUT:    return 'صرف كارتة';
     case EFFECTS.ROW_DISBURSEMENT:  return 'صرف كارتة مكتب';
     case EFFECTS.SALFA:             return 'دفعة من المستحق';
-    case EFFECTS.OWNER_DEDUCTION:   return 'خصم';
+    case EFFECTS.OWNER_DEDUCTION:   return 'تنزيل';
     case EFFECTS.EXPENSE:           return 'مصروف';
     case EFFECTS.SALARY:            return 'مرتب';
     case EFFECTS.RECEIPT_ADJUSTMENT:return 'فرق تعديل نموذج';
@@ -229,7 +229,9 @@ function _effectLabel(effect) {
 function _entryDescriptionDisplay(entry) {
   if (entry?.effect === EFFECTS.OWNER_DEDUCTION) {
     const note = String(entry.note ?? '').trim();
-    return note || 'خصم';
+    if (!note || note === 'خصم') return 'تنزيل';
+    if (note.startsWith('خصم — ')) return `تنزيل — ${note.slice('خصم — '.length)}`;
+    return note;
   }
   return entry?.description || entry?.note || '—';
 }
@@ -418,16 +420,18 @@ async function createOwnerDeduction(username, { client_id, client_type, client_n
 
   const isMatchedOwner = Boolean(client_id && client_type === CLIENT_TYPE.OWNER);
   if (client_id && !isMatchedOwner) {
-    throw new Error('❌ نوع العميل غير صالح لعملية الخصم');
+    throw new Error('❌ نوع العميل غير صالح لعملية التنزيل');
   }
 
   const refId = _uuid();
   const now = _nowISO();
   const rawNote = String(note || '').trim();
-  const treasuryNote = rawNote || 'خصم';
-  const ledgerNote = (!rawNote || rawNote === 'خصم')
-    ? 'خصم'
-    : (rawNote.startsWith('خصم — ') ? rawNote : `خصم — ${rawNote}`);
+  const treasuryNote = rawNote || 'تنزيل';
+  const ledgerNote = (!rawNote || rawNote === 'خصم' || rawNote === 'تنزيل')
+    ? 'تنزيل'
+    : (rawNote.startsWith('تنزيل — ') ? rawNote : (rawNote.startsWith('خصم — ')
+      ? `تنزيل — ${rawNote.slice('خصم — '.length)}`
+      : `تنزيل — ${rawNote}`));
 
   const treasuryPayload = {
     username,
@@ -442,7 +446,7 @@ async function createOwnerDeduction(username, { client_id, client_type, client_n
     client_name: cleanName,
     date: isoDate,
     applied_at: now,
-    description: 'خصم',
+    description: 'تنزيل',
     is_reversed: false,
     note: treasuryNote,
   };
@@ -469,7 +473,7 @@ async function createOwnerDeduction(username, { client_id, client_type, client_n
     ...treasuryPayload,
     ledger_op: ledgerOp,
   });
-  if (!apiRes.success) throw new Error(apiRes.message || 'فشل حفظ الخصم');
+  if (!apiRes.success) throw new Error(apiRes.message || 'فشل حفظ التنزيل');
 
   window.dispatchEvent(new CustomEvent(DOMAIN_EVENT.TREASURY_CHANGED));
   return Money.decimalizeRecord(apiRes.data.treasury);
@@ -1014,7 +1018,7 @@ async function _openOwnerDeductionModal() {
 
   const options = clients.map(c => `<option value="${_esc(c.name)}">${_esc(c.phone ? `${c.name} — #${c.id} (${c.phone})` : `${c.name} — #${c.id}`)}</option>`).join('');
 
-  _openModal('خصم', `
+  _openModal('تنزيل', `
     <div class="form-group mb-0">
       <label class="label mb-1" for="tOwnerDeductionPerson">الشخص</label>
       <input id="tOwnerDeductionPerson" type="text" list="tOwnerDeductionClientsList" class="input input-sm" placeholder="اختر من القائمة أو اكتب اسم">

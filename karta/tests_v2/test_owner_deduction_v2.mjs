@@ -192,7 +192,7 @@ test('2. TreasuryService.createOwnerDeduction sends exact atomic payloads for Ca
   assert.equal(caseA.payload.ledger_op.client_type, 'owner');
   assert.equal(caseA.payload.ledger_op.reference_type, 'owner_deduction');
   assert.equal(caseA.payload.ledger_op.reference_id, caseA.payload.reference_id);
-  assert.equal(caseA.payload.ledger_op.note, 'خصم — تأمين سيارة');
+  assert.equal(caseA.payload.ledger_op.note, 'تنزيل — تأمين سيارة');
 
   // Case B assertions
   const caseB = calls[1];
@@ -205,7 +205,7 @@ test('2. TreasuryService.createOwnerDeduction sends exact atomic payloads for Ca
   assert.equal(caseB.payload.client_id, null);
   assert.equal(caseB.payload.client_type, null);
   assert.equal(caseB.payload.client_name, 'شخص غير مسجل');
-  assert.equal(caseB.payload.note, 'خصم');
+  assert.equal(caseB.payload.note, 'تنزيل');
   assert.equal(caseB.payload.ledger_op, null);
   assert.notEqual(caseA.payload.reference_id, caseB.payload.reference_id);
 
@@ -340,7 +340,7 @@ test('4. In-memory SQLite transaction simulation verifies balances, linked edits
 test('5. Static isolation checks confirm dedicated UI/API wiring and untouched salfa behavior', () => {
   // Dedicated UI button, modal IDs, state property, and Arabic label
   assert.match(treasuryJs, /data-action="treasury-owner-deduction"[^>]*>➖ تنزيل<\/button>/);
-  assert.match(treasuryJs, /case EFFECTS\.OWNER_DEDUCTION:\s*return 'خصم';/);
+  assert.match(treasuryJs, /case EFFECTS\.OWNER_DEDUCTION:\s*return 'تنزيل';/);
   assert.match(treasuryJs, /_ownerDeductionClients:\s*\[\]/);
   for (const id of ['tOwnerDeductionPerson', 'tOwnerDeductionClientsList', 'tOwnerDeductionDisambigWrap', 'tOwnerDeductionOwnerChoice', 'tOwnerDeductionAmount', 'tOwnerDeductionDate', 'tOwnerDeductionNote']) {
     assert.ok(treasuryJs.includes(id), `Expected distinct modal element ID: ${id}`);
