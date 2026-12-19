@@ -755,7 +755,7 @@ function _renderShell() {
       <div class="flex flex-wrap gap-2 mb-6">
         <button type="button" data-action="treasury-deposit" class="btn btn-success btn-sm">➕ إيداع رأس مال</button>
         <button type="button" data-action="treasury-salfa" class="btn btn-primary btn-sm">💰 سلفة</button>
-        <button type="button" data-action="treasury-owner-deduction" class="btn btn-sm" style="background:linear-gradient(135deg,#b45309,#d97706);color:#fff;border:none;font-weight:700;">➖ خصم</button>
+        <button type="button" data-action="treasury-owner-deduction" class="btn btn-sm" style="background:linear-gradient(135deg,#b45309,#d97706);color:#fff;border:none;font-weight:700;">➖ تنزيل</button>
         <button type="button" data-action="treasury-expense" class="btn btn-secondary btn-sm">📦 مصروف / مرتب</button>
         <button type="button" data-action="treasury-receipt-adj" class="btn btn-sm" style="background:linear-gradient(135deg,#7c3aed,#a855f7);color:#fff;border:none;font-weight:700;">📋 فرق تعديل نموذج</button>
       </div>

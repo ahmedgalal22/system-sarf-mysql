@@ -339,7 +339,7 @@ test('4. In-memory SQLite transaction simulation verifies balances, linked edits
 
 test('5. Static isolation checks confirm dedicated UI/API wiring and untouched salfa behavior', () => {
   // Dedicated UI button, modal IDs, state property, and Arabic label
-  assert.match(treasuryJs, /data-action="treasury-owner-deduction"[^>]*>➖ خصم<\/button>/);
+  assert.match(treasuryJs, /data-action="treasury-owner-deduction"[^>]*>➖ تنزيل<\/button>/);
   assert.match(treasuryJs, /case EFFECTS\.OWNER_DEDUCTION:\s*return 'خصم';/);
   assert.match(treasuryJs, /_ownerDeductionClients:\s*\[\]/);
   for (const id of ['tOwnerDeductionPerson', 'tOwnerDeductionClientsList', 'tOwnerDeductionDisambigWrap', 'tOwnerDeductionOwnerChoice', 'tOwnerDeductionAmount', 'tOwnerDeductionDate', 'tOwnerDeductionNote']) {
