@@ -5,7 +5,7 @@
  * Treasury entries (effect column):
  *   capital_deposit    ← إيداع رأس مال
  *   receipt_payout     ← صرف كارتة
- *   salfa              ← سلفة لصاحب مركبة/شخص آخر
+ *   salfa              ← دفعة من المستحق لصاحب مركبة/شخص آخر
  *   owner_deduction    ← خصم
  *   expense            ← مصروف
  *   salary             ← مرتب
@@ -217,7 +217,7 @@ function _effectLabel(effect) {
     case EFFECTS.CAPITAL_DEPOSIT:   return 'إيداع رأس مال';
     case EFFECTS.RECEIPT_PAYOUT:    return 'صرف كارتة';
     case EFFECTS.ROW_DISBURSEMENT:  return 'صرف كارتة مكتب';
-    case EFFECTS.SALFA:             return 'سلفة';
+    case EFFECTS.SALFA:             return 'دفعة من المستحق';
     case EFFECTS.OWNER_DEDUCTION:   return 'خصم';
     case EFFECTS.EXPENSE:           return 'مصروف';
     case EFFECTS.SALARY:            return 'مرتب';
@@ -292,7 +292,7 @@ async function depositCapital(username, { amount, date, note }) {
 }
 
 /**
- * Create a salfa (سلفة) — partial advance payment to a client
+ * Create a salfa (دفعة من المستحق) — partial advance payment to a client
  */
 async function createSalfa(username, { client_id, client_type, client_name, amount, date, note }) {
   if (!username) throw new Error('[Treasury] username required');
@@ -301,7 +301,7 @@ async function createSalfa(username, { client_id, client_type, client_name, amou
   const isoDate = date || _todayISO();
   const refId = _uuid();
   const now = _nowISO();
-  const noteText = String(note || '').trim() || 'سلفة';
+  const noteText = String(note || '').trim() || 'دفعة من المستحق';
 
   const ops = [
     // Treasury: cash out
@@ -346,7 +346,7 @@ async function createSalfa(username, { client_id, client_type, client_name, amou
         date: isoDate,
         applied_at: now,
         is_reversed: false,
-        note: `سلفة — ${noteText}`,
+        note: `دفعة من المستحق — ${noteText}`,
       },
     });
   }
@@ -754,7 +754,7 @@ function _renderShell() {
       <!-- Action Buttons -->
       <div class="flex flex-wrap gap-2 mb-6">
         <button type="button" data-action="treasury-deposit" class="btn btn-success btn-sm">➕ إيداع رأس مال</button>
-        <button type="button" data-action="treasury-salfa" class="btn btn-primary btn-sm">💰 سلفة</button>
+        <button type="button" data-action="treasury-salfa" class="btn btn-primary btn-sm">💰 دفعة من المستحق</button>
         <button type="button" data-action="treasury-owner-deduction" class="btn btn-sm" style="background:linear-gradient(135deg,#b45309,#d97706);color:#fff;border:none;font-weight:700;">➖ تنزيل</button>
         <button type="button" data-action="treasury-expense" class="btn btn-secondary btn-sm">📦 مصروف / مرتب</button>
         <button type="button" data-action="treasury-receipt-adj" class="btn btn-sm" style="background:linear-gradient(135deg,#7c3aed,#a855f7);color:#fff;border:none;font-weight:700;">📋 فرق تعديل نموذج</button>
@@ -981,7 +981,7 @@ async function _openSalfaModal() {
 
   const options = clients.map(c => `<option value="${_esc(c.name)}" data-id="${c.id}" data-type="${c.type}"></option>`).join('');
 
-  _openModal('سلفة', `
+  _openModal('دفعة من المستحق', `
     <div class="form-group mb-0">
       <label class="label mb-1" for="tSalfaPerson">الشخص</label>
       <input id="tSalfaPerson" type="text" list="tSalfaClientsList" class="input input-sm" placeholder="اختر من القائمة أو اكتب اسم">

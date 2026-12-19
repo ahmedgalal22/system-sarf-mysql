@@ -390,7 +390,7 @@ test('6. owner_deduction description displays saved note (fallback "خصم") in 
 
   // Other treasury entry types preserve exact previous description || note || '—' behavior
   assert.equal(entryDescriptionDisplay({ effect: 'expense', description: 'بنزين', note: 'ملاحظة' }), 'بنزين');
-  assert.equal(entryDescriptionDisplay({ effect: 'salfa', description: '', note: 'سلفة نقدية' }), 'سلفة نقدية');
+  assert.equal(entryDescriptionDisplay({ effect: 'salfa', description: '', note: 'دفعة من المستحق نقدية' }), 'دفعة من المستحق نقدية');
   assert.equal(entryDescriptionDisplay({ effect: 'capital_deposit', description: null, note: null }), '—');
   assert.equal(entryDescriptionDisplay({ effect: 'salary', description: 'مرتب: أحمد', note: 'شهر 12' }), 'مرتب: أحمد');
 

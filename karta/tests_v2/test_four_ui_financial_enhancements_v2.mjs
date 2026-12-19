@@ -345,7 +345,7 @@ test('1. Treasury Page — Search by transaction type (#treasuryTypeSearch) and 
       amount: 120000, // 1200.00
       date: '2026-10-21',
       applied_at: '2026-10-21T10:00:00',
-      description: 'سلفة سائق',
+      description: 'دفعة من المستحق سائق',
       client_name: 'أحمد حسن',
       is_reversed: 0,
     },
@@ -377,17 +377,17 @@ test('1. Treasury Page — Search by transaction type (#treasuryTypeSearch) and 
   // Verify all 3 entries are initially visible
   const tbodyEl = elementsById.get('treasuryTableBody');
   assert.ok(tbodyEl.innerHTML.includes('إيداع رأس مال'));
-  assert.ok(tbodyEl.innerHTML.includes('سلفة'));
+  assert.ok(tbodyEl.innerHTML.includes('دفعة من المستحق'));
   assert.ok(tbodyEl.innerHTML.includes('مصروف'));
 
-  // Filter by transaction type "سلفة"
+  // Filter by transaction type "دفعة من المستحق"
   const typeSearchInput = elementsById.get('treasuryTypeSearch');
-  typeSearchInput.value = 'سلفة';
+  typeSearchInput.value = 'دفعة من المستحق';
   for (const listener of docInputListeners) {
     listener({
       target: {
         id: 'treasuryTypeSearch',
-        value: 'سلفة',
+        value: 'دفعة من المستحق',
         classList: makeClassList(),
         dataset: { filter: 'treasury-type-search' },
         closest(sel) {
@@ -398,7 +398,7 @@ test('1. Treasury Page — Search by transaction type (#treasuryTypeSearch) and 
   }
   await new Promise((r) => setTimeout(r, 30));
 
-  assert.ok(tbodyEl.innerHTML.includes('أحمد حسن'), 'Matching سلفة row must remain visible');
+  assert.ok(tbodyEl.innerHTML.includes('أحمد حسن'), 'Matching دفعة من المستحق row must remain visible');
   assert.ok(!tbodyEl.innerHTML.includes('إيداع افتتاحي'), 'Non-matching إيداع رأس مال row must be hidden');
   assert.ok(!tbodyEl.innerHTML.includes('صيانة مكتبية'), 'Non-matching مصروف row must be hidden');
 

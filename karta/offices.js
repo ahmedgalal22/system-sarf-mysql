@@ -860,8 +860,8 @@ export function formatMovementReference(entry, receiptCustomer = '') {
 
   // 5. Salfa / advance
   if (refType === 'salfa' || type === 'salfa' || effect === 'salfa') {
-    if (cleanNote) return `سلفة مالية — ${cleanNote}`;
-    return 'سلفة مالية';
+    if (cleanNote) return `دفعة من المستحق مالية — ${cleanNote}`;
+    return 'دفعة من المستحق مالية';
   }
 
   // 6. Manual office withdrawal / balance deduction

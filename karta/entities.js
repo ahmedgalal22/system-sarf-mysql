@@ -413,7 +413,7 @@ function _ledgerNote(entry) {
   }
   // Salfa
   if (refType === 'salfa') {
-    return note || 'سلفة';
+    return note || 'دفعة من المستحق';
   }
   // Office entries
   if (type === 'OFFICE_DEPOSIT') return note || 'إيداع مكتب';
