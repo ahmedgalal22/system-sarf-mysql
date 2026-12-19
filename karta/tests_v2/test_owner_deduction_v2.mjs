@@ -1,7 +1,7 @@
 /**
  * node --test karta/tests_v2/test_owner_deduction_v2.mjs
  *
- * Verifies the independent treasury deduction operation ("تنزيل" / owner_deduction):
+ * Verifies the independent treasury deduction operation ("سلفة" / owner_deduction):
  *   1. Real TreasuryService.createOwnerDeduction / editEntry / deleteEntry / getSummary / getEntries
  *   2. Real resolveOwnerDeductionSelection (exact match, no partial match, broker/deleted exclusion,
  *      duplicate owner name ambiguity & safe ID disambiguation)
@@ -192,7 +192,7 @@ test('2. TreasuryService.createOwnerDeduction sends exact atomic payloads for Ca
   assert.equal(caseA.payload.ledger_op.client_type, 'owner');
   assert.equal(caseA.payload.ledger_op.reference_type, 'owner_deduction');
   assert.equal(caseA.payload.ledger_op.reference_id, caseA.payload.reference_id);
-  assert.equal(caseA.payload.ledger_op.note, 'تنزيل — تأمين سيارة');
+  assert.equal(caseA.payload.ledger_op.note, 'سلفة — تأمين سيارة');
 
   // Case B assertions
   const caseB = calls[1];
@@ -205,7 +205,7 @@ test('2. TreasuryService.createOwnerDeduction sends exact atomic payloads for Ca
   assert.equal(caseB.payload.client_id, null);
   assert.equal(caseB.payload.client_type, null);
   assert.equal(caseB.payload.client_name, 'شخص غير مسجل');
-  assert.equal(caseB.payload.note, 'تنزيل');
+  assert.equal(caseB.payload.note, 'سلفة');
   assert.equal(caseB.payload.ledger_op, null);
   assert.notEqual(caseA.payload.reference_id, caseB.payload.reference_id);
 
@@ -339,8 +339,8 @@ test('4. In-memory SQLite transaction simulation verifies balances, linked edits
 
 test('5. Static isolation checks confirm dedicated UI/API wiring and untouched salfa behavior', () => {
   // Dedicated UI button, modal IDs, state property, and Arabic label
-  assert.match(treasuryJs, /data-action="treasury-owner-deduction"[^>]*>➖ تنزيل<\/button>/);
-  assert.match(treasuryJs, /case EFFECTS\.OWNER_DEDUCTION:\s*return 'تنزيل';/);
+  assert.match(treasuryJs, /data-action="treasury-owner-deduction"[^>]*>➖ سلفة<\/button>/);
+  assert.match(treasuryJs, /case EFFECTS\.OWNER_DEDUCTION:\s*return 'سلفة';/);
   assert.match(treasuryJs, /_ownerDeductionClients:\s*\[\]/);
   for (const id of ['tOwnerDeductionPerson', 'tOwnerDeductionClientsList', 'tOwnerDeductionDisambigWrap', 'tOwnerDeductionOwnerChoice', 'tOwnerDeductionAmount', 'tOwnerDeductionDate', 'tOwnerDeductionNote']) {
     assert.ok(treasuryJs.includes(id), `Expected distinct modal element ID: ${id}`);
@@ -369,7 +369,7 @@ test('5. Static isolation checks confirm dedicated UI/API wiring and untouched s
   assert.match(deletePhp, /reverseByReferenceForUser\(\$username, \(string\)\$existing\['reference_id'\], 'owner_deduction'\)/);
 });
 
-test('6. owner_deduction description displays saved note (fallback "تنزيل") in both table and print without altering other entry types', () => {
+test('6. owner_deduction description displays saved note (fallback "سلفة") in both table and print without altering other entry types', () => {
   // Owner deduction with specific Arabic note overrides fixed description "خصم"
   assert.equal(
     entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: 'مراجعة حساب المالك' }),
@@ -383,14 +383,14 @@ test('6. owner_deduction description displays saved note (fallback "تنزيل")
   );
 
   // Legacy default labels are displayed with the new visible name.
-  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: 'خصم' }), 'تنزيل');
-  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: 'خصم — تأمين سيارة' }), 'تنزيل — تأمين سيارة');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: 'خصم' }), 'سلفة');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'خصم', note: 'خصم — تأمين سيارة' }), 'سلفة — تأمين سيارة');
 
   // Empty/whitespace/null notes use the new visible fallback.
-  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'تنزيل', note: '' }), 'تنزيل');
-  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'تنزيل', note: '   ' }), 'تنزيل');
-  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'تنزيل', note: null }), 'تنزيل');
-  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'تنزيل' }), 'تنزيل');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'سلفة', note: '' }), 'سلفة');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'سلفة', note: '   ' }), 'سلفة');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'سلفة', note: null }), 'سلفة');
+  assert.equal(entryDescriptionDisplay({ effect: 'owner_deduction', description: 'سلفة' }), 'سلفة');
 
   // Other treasury entry types preserve exact previous description || note || '—' behavior
   assert.equal(entryDescriptionDisplay({ effect: 'expense', description: 'بنزين', note: 'ملاحظة' }), 'بنزين');

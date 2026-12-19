@@ -53,19 +53,19 @@ try {
             jsonError('لا يمكن تحويل حركة الخزنة إلى حركة مرتبطة بحالة صرف أو دفع إيصال', 400);
         }
 
-        // ─── Isolated branch: Independent Owner Deduction (تنزيل) ───────────────
+        // ─── Isolated branch: Independent Owner Deduction (سلفة) ───────────────
         if (($existing['effect'] ?? '') === 'owner_deduction') {
             if (intval($existing['is_reversed'] ?? 0) === 1) {
                 $db->rollBack();
-                jsonError('لا يمكن تعديل عملية تنزيل محذوفة', 409);
+                jsonError('لا يمكن تعديل عملية سلفة محذوفة', 409);
             }
             if (array_key_exists('effect', $body) && $body['effect'] !== 'owner_deduction') {
                 $db->rollBack();
-                jsonError('لا يمكن تغيير نوع عملية التنزيل', 400);
+                jsonError('لا يمكن تغيير نوع عملية السلفة', 400);
             }
             if (array_key_exists('type', $body) && $body['type'] !== 'withdraw') {
                 $db->rollBack();
-                jsonError('لا يمكن تغيير اتجاه عملية التنزيل', 400);
+                jsonError('لا يمكن تغيير اتجاه عملية السلفة', 400);
             }
 
             $deductionPatch = [];
@@ -91,7 +91,7 @@ try {
             }
             if (array_key_exists('note', $body)) {
                 $rawNote = trim((string)($body['note'] ?? ''));
-                $deductionPatch['note'] = $rawNote !== '' ? $rawNote : 'تنزيل';
+                $deductionPatch['note'] = $rawNote !== '' ? $rawNote : 'سلفة';
             }
 
             $isOwnerDeductionWithOwner = !empty($existing['client_id']) && ($existing['client_type'] ?? '') === 'owner';
@@ -100,12 +100,12 @@ try {
                 $refId = (string)($existing['reference_id'] ?? '');
                 if ($refId === '' || ($existing['reference_type'] ?? '') !== 'owner_deduction') {
                     $db->rollBack();
-                    jsonError('بيانات مرجع التنزيل غير متسقة', 409);
+                    jsonError('بيانات مرجع السلفة غير متسقة', 409);
                 }
                 $activeLedgers = $ledgerRepo->getActiveByReferenceForUser($username, $refId, 'owner_deduction', true);
                 if (count($activeLedgers) !== 1) {
                     $db->rollBack();
-                    jsonError('تعذر العثور على قيد الدفتر الوحيد المرتبط بعملية التنزيل', 409);
+                    jsonError('تعذر العثور على قيد الدفتر الوحيد المرتبط بعملية السلفة', 409);
                 }
                 $linkedLedger = $activeLedgers[0];
             }
@@ -118,15 +118,15 @@ try {
                 if (array_key_exists('date', $deductionPatch)) $ledgerPatch['date'] = $deductionPatch['date'];
                 if (array_key_exists('note', $deductionPatch)) {
                     $tNote = $deductionPatch['note'];
-                    $ledgerPatch['note'] = ($tNote === '' || $tNote === 'تنزيل')
-                        ? 'تنزيل'
-                        : (strpos($tNote, 'تنزيل — ') === 0 ? $tNote : (strpos($tNote, 'خصم — ') === 0 ? 'تنزيل — ' . substr($tNote, strlen('خصم — ')) : 'تنزيل — ' . $tNote));
+                    $ledgerPatch['note'] = ($tNote === '' || $tNote === 'سلفة')
+                        ? 'سلفة'
+                        : (strpos($tNote, 'سلفة — ') === 0 ? $tNote : (strpos($tNote, 'خصم — ') === 0 ? 'سلفة — ' . substr($tNote, strlen('خصم — ')) : 'سلفة — ' . $tNote));
                 }
                 if (!empty($ledgerPatch)) {
                     $ledgerUpdated = $ledgerRepo->update(intval($linkedLedger['id']), $ledgerPatch, $username);
                     if (!$ledgerUpdated) {
                         $db->rollBack();
-                        jsonError('فشل تحديث قيد الدفتر المرتبط بعملية التنزيل', 409);
+                        jsonError('فشل تحديث قيد الدفتر المرتبط بعملية السلفة', 409);
                     }
                 }
             }
@@ -139,7 +139,7 @@ try {
         }
         if (array_key_exists('effect', $patch) && $patch['effect'] === 'owner_deduction') {
             $db->rollBack();
-            jsonError('لا يمكن تحويل حركة الخزنة إلى عملية تنزيل', 400);
+            jsonError('لا يمكن تحويل حركة الخزنة إلى عملية سلفة', 400);
         }
 
         $updated = $treasuryRepo->update($id, $patch, $username);

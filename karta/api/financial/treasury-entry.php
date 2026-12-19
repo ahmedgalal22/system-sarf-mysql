@@ -26,17 +26,17 @@ if (in_array($submittedRefType, [ReceiptRepository::REF_TYPE_ROW_DISBURSEMENT, R
     jsonError('لا يمكن إنشاء حركة خزنة مرتبطة بحالة صرف أو دفع إيصال من شاشة الخزنة مباشرة', 400);
 }
 
-// ─── Isolated branch: Independent Owner Deduction (تنزيل) ───────────────────────
+// ─── Isolated branch: Independent Owner Deduction (سلفة) ───────────────────────
 // Never enters generic creation or salfa allocation logic.
 if ($submittedEffect === 'owner_deduction' || $submittedRefType === 'owner_deduction') {
     if ($submittedEffect !== 'owner_deduction' || $submittedRefType !== 'owner_deduction') {
-        jsonError('بيانات نوع التنزيل أو المرجع غير متسقة', 400);
+        jsonError('بيانات نوع السلفة أو المرجع غير متسقة', 400);
     }
     if (($body['type'] ?? '') !== 'withdraw') {
-        jsonError('عملية التنزيل يجب أن تكون سحبًا من الخزنة', 400);
+        jsonError('عملية السلفة يجب أن تكون سحبًا من الخزنة', 400);
     }
     if (($body['account_type'] ?? 'cash') !== 'cash') {
-        jsonError('عملية التنزيل يجب أن تكون من الخزنة النقدية', 400);
+        jsonError('عملية السلفة يجب أن تكون من الخزنة النقدية', 400);
     }
 
     $rawAmount = $body['amount'] ?? null;
@@ -55,14 +55,14 @@ if ($submittedEffect === 'owner_deduction' || $submittedRefType === 'owner_deduc
 
     $refId = trim((string)($body['reference_id'] ?? ''));
     if ($refId === '' || strlen($refId) > 100) {
-        jsonError('معرف المرجع مطلوب لعملية التنزيل', 400);
+        jsonError('معرف المرجع مطلوب لعملية السلفة', 400);
     }
 
     $rawNote = trim((string)($body['note'] ?? ''));
-    $treasuryNote = $rawNote !== '' ? $rawNote : 'تنزيل';
-    $ledgerNote = ($rawNote === '' || $rawNote === 'خصم' || $rawNote === 'تنزيل')
-        ? 'تنزيل'
-        : (strpos($rawNote, 'تنزيل — ') === 0 ? $rawNote : (strpos($rawNote, 'خصم — ') === 0 ? 'تنزيل — ' . substr($rawNote, strlen('خصم — ')) : 'تنزيل — ' . $rawNote));
+    $treasuryNote = $rawNote !== '' ? $rawNote : 'سلفة';
+    $ledgerNote = ($rawNote === '' || $rawNote === 'خصم' || $rawNote === 'سلفة')
+        ? 'سلفة'
+        : (strpos($rawNote, 'سلفة — ') === 0 ? $rawNote : (strpos($rawNote, 'خصم — ') === 0 ? 'سلفة — ' . substr($rawNote, strlen('خصم — ')) : 'سلفة — ' . $rawNote));
 
     $appliedAt = trim((string)($body['applied_at'] ?? ''));
     if ($appliedAt === '') {
@@ -93,7 +93,7 @@ if ($submittedEffect === 'owner_deduction' || $submittedRefType === 'owner_deduc
             jsonError('معرف المالك غير صالح', 400);
         }
         if ($rawClientType !== 'owner') {
-            jsonError('نوع العميل لعملية التنزيل المرتبط بحساب يجب أن يكون مالكًا', 400);
+            jsonError('نوع العميل لعملية السلفة المرتبط بحساب يجب أن يكون مالكًا', 400);
         }
         if ($hasLedgerOp) {
             if (!is_array($body['ledger_op'])) {
@@ -142,7 +142,7 @@ if ($submittedEffect === 'owner_deduction' || $submittedRefType === 'owner_deduc
             $dupTStmt->execute([':u' => $username, ':rt' => 'owner_deduction', ':rid' => $refId]);
             if ($dupTStmt->fetch()) {
                 $db->rollBack();
-                jsonError('تم تسجيل عملية التنزيل هذه بالفعل', 409);
+                jsonError('تم تسجيل عملية السلفة هذه بالفعل', 409);
             }
 
             $ownerRow = null;
@@ -158,7 +158,7 @@ if ($submittedEffect === 'owner_deduction' || $submittedRefType === 'owner_deduc
                 }
                 if (($ownerRow['owner_type'] ?? 'owner') === 'broker') {
                     $db->rollBack();
-                    jsonError('لا يمكن ربط عملية التنزيل بسِمسار', 400);
+                    jsonError('لا يمكن ربط عملية السلفة بسِمسار', 400);
                 }
                 if (trim((string)($ownerRow['name'] ?? '')) === '') {
                     $db->rollBack();
@@ -183,7 +183,7 @@ if ($submittedEffect === 'owner_deduction' || $submittedRefType === 'owner_deduc
                 'client_name'    => $finalClientName,
                 'date'           => $date,
                 'applied_at'     => $appliedAt,
-                'description'    => 'تنزيل',
+                'description'    => 'سلفة',
                 'note'           => $treasuryNote,
                 'is_reversed'    => 0,
             ]);

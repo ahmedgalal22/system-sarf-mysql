@@ -218,7 +218,7 @@ function _effectLabel(effect) {
     case EFFECTS.RECEIPT_PAYOUT:    return 'صرف كارتة';
     case EFFECTS.ROW_DISBURSEMENT:  return 'صرف كارتة مكتب';
     case EFFECTS.SALFA:             return 'دفعة من المستحق';
-    case EFFECTS.OWNER_DEDUCTION:   return 'تنزيل';
+    case EFFECTS.OWNER_DEDUCTION:   return 'سلفة';
     case EFFECTS.EXPENSE:           return 'مصروف';
     case EFFECTS.SALARY:            return 'مرتب';
     case EFFECTS.RECEIPT_ADJUSTMENT:return 'فرق تعديل نموذج';
@@ -229,8 +229,8 @@ function _effectLabel(effect) {
 function _entryDescriptionDisplay(entry) {
   if (entry?.effect === EFFECTS.OWNER_DEDUCTION) {
     const note = String(entry.note ?? '').trim();
-    if (!note || note === 'خصم') return 'تنزيل';
-    if (note.startsWith('خصم — ')) return `تنزيل — ${note.slice('خصم — '.length)}`;
+    if (!note || note === 'خصم') return 'سلفة';
+    if (note.startsWith('خصم — ')) return `سلفة — ${note.slice('خصم — '.length)}`;
     return note;
   }
   return entry?.description || entry?.note || '—';
@@ -420,18 +420,18 @@ async function createOwnerDeduction(username, { client_id, client_type, client_n
 
   const isMatchedOwner = Boolean(client_id && client_type === CLIENT_TYPE.OWNER);
   if (client_id && !isMatchedOwner) {
-    throw new Error('❌ نوع العميل غير صالح لعملية التنزيل');
+    throw new Error('❌ نوع العميل غير صالح لعملية السلفة');
   }
 
   const refId = _uuid();
   const now = _nowISO();
   const rawNote = String(note || '').trim();
-  const treasuryNote = rawNote || 'تنزيل';
-  const ledgerNote = (!rawNote || rawNote === 'خصم' || rawNote === 'تنزيل')
-    ? 'تنزيل'
-    : (rawNote.startsWith('تنزيل — ') ? rawNote : (rawNote.startsWith('خصم — ')
-      ? `تنزيل — ${rawNote.slice('خصم — '.length)}`
-      : `تنزيل — ${rawNote}`));
+  const treasuryNote = rawNote || 'سلفة';
+  const ledgerNote = (!rawNote || rawNote === 'خصم' || rawNote === 'سلفة')
+    ? 'سلفة'
+    : (rawNote.startsWith('سلفة — ') ? rawNote : (rawNote.startsWith('خصم — ')
+      ? `سلفة — ${rawNote.slice('خصم — '.length)}`
+      : `سلفة — ${rawNote}`));
 
   const treasuryPayload = {
     username,
@@ -446,7 +446,7 @@ async function createOwnerDeduction(username, { client_id, client_type, client_n
     client_name: cleanName,
     date: isoDate,
     applied_at: now,
-    description: 'تنزيل',
+    description: 'سلفة',
     is_reversed: false,
     note: treasuryNote,
   };
@@ -473,7 +473,7 @@ async function createOwnerDeduction(username, { client_id, client_type, client_n
     ...treasuryPayload,
     ledger_op: ledgerOp,
   });
-  if (!apiRes.success) throw new Error(apiRes.message || 'فشل حفظ التنزيل');
+  if (!apiRes.success) throw new Error(apiRes.message || 'فشل حفظ السلفة');
 
   window.dispatchEvent(new CustomEvent(DOMAIN_EVENT.TREASURY_CHANGED));
   return Money.decimalizeRecord(apiRes.data.treasury);
@@ -759,7 +759,7 @@ function _renderShell() {
       <div class="flex flex-wrap gap-2 mb-6">
         <button type="button" data-action="treasury-deposit" class="btn btn-success btn-sm">➕ إيداع رأس مال</button>
         <button type="button" data-action="treasury-salfa" class="btn btn-primary btn-sm">💰 دفعة من المستحق</button>
-        <button type="button" data-action="treasury-owner-deduction" class="btn btn-sm" style="background:linear-gradient(135deg,#b45309,#d97706);color:#fff;border:none;font-weight:700;">➖ تنزيل</button>
+        <button type="button" data-action="treasury-owner-deduction" class="btn btn-sm" style="background:linear-gradient(135deg,#b45309,#d97706);color:#fff;border:none;font-weight:700;">➖ سلفة</button>
         <button type="button" data-action="treasury-expense" class="btn btn-secondary btn-sm">📦 مصروف / مرتب</button>
         <button type="button" data-action="treasury-receipt-adj" class="btn btn-sm" style="background:linear-gradient(135deg,#7c3aed,#a855f7);color:#fff;border:none;font-weight:700;">📋 فرق تعديل نموذج</button>
       </div>
@@ -1018,7 +1018,7 @@ async function _openOwnerDeductionModal() {
 
   const options = clients.map(c => `<option value="${_esc(c.name)}">${_esc(c.phone ? `${c.name} — #${c.id} (${c.phone})` : `${c.name} — #${c.id}`)}</option>`).join('');
 
-  _openModal('تنزيل', `
+  _openModal('سلفة', `
     <div class="form-group mb-0">
       <label class="label mb-1" for="tOwnerDeductionPerson">الشخص</label>
       <input id="tOwnerDeductionPerson" type="text" list="tOwnerDeductionClientsList" class="input input-sm" placeholder="اختر من القائمة أو اكتب اسم">

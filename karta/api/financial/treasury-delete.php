@@ -43,23 +43,23 @@ try {
             jsonError('لا يمكن حذف حركة خزنة مرتبطة بحالة صرف أو دفع إيصال من شاشة الخزنة مباشرة', 409);
         }
 
-        // ─── Isolated branch: Independent Owner Deduction (تنزيل) ───────────────
+        // ─── Isolated branch: Independent Owner Deduction (سلفة) ───────────────
         if (($existing['effect'] ?? '') === 'owner_deduction') {
             if (intval($existing['is_reversed'] ?? 0) === 1) {
                 $db->rollBack();
-                jsonError('تم حذف عملية التنزيل هذه بالفعل', 409);
+                jsonError('تم حذف عملية السلفة هذه بالفعل', 409);
             }
             $isOwnerDeductionWithOwner = !empty($existing['client_id']) && ($existing['client_type'] ?? '') === 'owner';
             if ($isOwnerDeductionWithOwner) {
                 $refId = (string)($existing['reference_id'] ?? '');
                 if ($refId === '' || ($existing['reference_type'] ?? '') !== 'owner_deduction') {
                     $db->rollBack();
-                    jsonError('بيانات مرجع التنزيل غير متسقة', 409);
+                    jsonError('بيانات مرجع السلفة غير متسقة', 409);
                 }
                 $activeLedgers = $ledgerRepo->getActiveByReferenceForUser($username, $refId, 'owner_deduction', true);
                 if (count($activeLedgers) !== 1) {
                     $db->rollBack();
-                    jsonError('تعذر العثور على قيد الدفتر الوحيد المرتبط بعملية التنزيل', 409);
+                    jsonError('تعذر العثور على قيد الدفتر الوحيد المرتبط بعملية السلفة', 409);
                 }
             }
 
@@ -75,7 +75,7 @@ try {
                 $reversedCount = $ledgerRepo->reverseByReferenceForUser($username, (string)$existing['reference_id'], 'owner_deduction');
                 if ($reversedCount !== 1) {
                     $db->rollBack();
-                    jsonError('فشل عكس قيد الدفتر المرتبط بعملية التنزيل', 409);
+                    jsonError('فشل عكس قيد الدفتر المرتبط بعملية السلفة', 409);
                 }
             }
 

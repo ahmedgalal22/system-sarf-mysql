@@ -1316,7 +1316,7 @@ test('Owner statement labels receipt save and paid movements without changing am
   assert.equal(http.mock.calls.filter(call => call.arguments[1].method !== 'GET').length, 2);
 });
 
-test('Owner statement displays owner_deduction movements as تنزيل without changing stored notes', async () => {
+test('Owner statement displays owner_deduction movements as سلفة without changing stored notes', async () => {
   resetMockServer();
   const opening = mockLedgerEntries[0];
   mockLedgerEntries.push(
@@ -1332,8 +1332,8 @@ test('Owner statement displays owner_deduction movements as تنزيل without c
   await showOwnerDetails('1', 'owner');
 
   const rows = Array.from(document.getElementById('clientLedgerBody').rows);
-  assert.ok(rows.some(row => row.cells[3].textContent === 'تنزيل — تأمين سيارة'));
-  assert.ok(rows.some(row => row.cells[3].textContent === 'تنزيل'));
+  assert.ok(rows.some(row => row.cells[3].textContent === 'سلفة — تأمين سيارة'));
+  assert.ok(rows.some(row => row.cells[3].textContent === 'سلفة'));
   assert.deepEqual(mockLedgerEntries.slice(1).map(entry => entry.note), storedNotes,
     'Display labels must not rewrite persisted ledger notes');
 });

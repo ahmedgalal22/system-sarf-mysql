@@ -418,8 +418,8 @@ function _ledgerNote(entry) {
   // Owner deduction — keep legacy stored notes readable under the current visible label.
   if (refType === 'owner_deduction') {
     const cleanNote = String(note || '').trim();
-    if (!cleanNote || cleanNote === 'خصم' || cleanNote === 'تنزيل') return 'تنزيل';
-    if (cleanNote.startsWith('خصم — ')) return 'تنزيل — ' + cleanNote.slice('خصم — '.length);
+    if (!cleanNote || cleanNote === 'خصم' || cleanNote === 'سلفة') return 'سلفة';
+    if (cleanNote.startsWith('خصم — ')) return 'سلفة — ' + cleanNote.slice('خصم — '.length);
     return cleanNote;
   }
   // Office entries
