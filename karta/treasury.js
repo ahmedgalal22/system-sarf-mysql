@@ -4,7 +4,7 @@
  *
  * Treasury entries (effect column):
  *   capital_deposit    ← إيداع رأس مال
- *   receipt_payout     ← صرف كارتة (تلقائي من updateReceiptStatus)
+ *   receipt_payout     ← صرف كارتة
  *   salfa              ← سلفة لصاحب مركبة/شخص آخر
  *   expense            ← مصروف
  *   salary             ← مرتب

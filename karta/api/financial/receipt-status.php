@@ -175,6 +175,6 @@ if ($rawRowId !== null) {
     exit;
 }
 
-// 3. Reject ambiguous legacy status requests lacking both payment_status and row_id
-// so legacy payout_status cannot create competing financial postings or conflate statuses.
+// 3. Reject ambiguous status requests lacking both payment_status and row_id
+// so legacy status requests cannot create competing financial postings or conflate statuses.
 jsonError('يجب تحديد نوع الحالة: حالة الدفع للإيصال (payment_status) أو معرف الصف لحالة الصرف (row_id)', 400);

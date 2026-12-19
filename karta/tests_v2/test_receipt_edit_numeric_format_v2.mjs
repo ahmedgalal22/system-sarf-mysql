@@ -334,7 +334,6 @@ test('4. End-to-end loadReceiptForEdit() prefills integer, decimal, and zero/emp
     client_id: 'owner-1',
     client_type: 'owner',
     client_name: 'عميل تجريبي',
-    payout_status: 'unpaid',
     payment_status: 'unpaid',
     previous_balance: 0,
     general_add: 0,      // 0 cents -> '0' in #generalAdd
@@ -446,7 +445,6 @@ test('5. Disbursement Form Totals Table includes manual field "تم خصمه" af
     client_id: 'owner-1',
     client_type: 'owner',
     client_name: 'أحمد جلال',
-    payout_status: 'unpaid',
     general_add: 0,
     previous_balance: 0,
     paid: 95000,

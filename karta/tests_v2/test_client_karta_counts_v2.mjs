@@ -37,26 +37,25 @@ test('unpaid receipt counts honor status, deletion, user scope, and exact client
       client_id TEXT,
       client_type TEXT,
       payment_status TEXT,
-      payout_status TEXT,
       deleted_at TEXT,
       rows TEXT
     )`);
     const insert = db.prepare(`INSERT INTO receipts
-      (username, client_id, client_type, payment_status, payout_status, deleted_at, rows)
-      VALUES (?, ?, ?, ?, ?, ?, ?)`);
+      (username, client_id, client_type, payment_status, deleted_at, rows)
+      VALUES (?, ?, ?, ?, ?, ?)`);
     const receipt = ({ username = 'alpha', clientId = '7', clientType = 'owner',
-      paymentStatus = 'unpaid', payoutStatus = 'unpaid', deletedAt = null, details = [] } = {}) =>
-      insert.run(username, clientId, clientType, paymentStatus, payoutStatus, deletedAt, JSON.stringify(details));
+      paymentStatus = 'unpaid', deletedAt = null, details = [] } = {}) =>
+      insert.run(username, clientId, clientType, paymentStatus, deletedAt, JSON.stringify(details));
 
-    // Different detail counts (including separators) and payout states still mean one
+    // Different detail counts (including separators) still mean one
     // eligible receipt apiece; only payment_status controls this counter.
-    receipt({ payoutStatus: 'paid', details: [{}, {}, { _type: 'separator' }, {}, {}] });
-    receipt({ payoutStatus: 'unpaid', details: [{}, { _type: 'separator' }, {}] });
-    receipt({ payoutStatus: 'partial', details: [] });
-    receipt({ payoutStatus: 'cancelled', details: [{}, {}] });
+    receipt({ details: [{}, {}, { _type: 'separator' }, {}, {}] });
+    receipt({ details: [{}, { _type: 'separator' }, {}] });
+    receipt({ details: [] });
+    receipt({ details: [{}, {}] });
 
-    receipt({ paymentStatus: 'paid', payoutStatus: 'unpaid', details: [{}, {}, {}] });
-    receipt({ paymentStatus: null, payoutStatus: 'unpaid', details: [{}, {}] });
+    receipt({ paymentStatus: 'paid', details: [{}, {}, {}] });
+    receipt({ paymentStatus: null, details: [{}, {}] });
     receipt({ deletedAt: '2026-12-01 10:00:00', details: [{}, {}, {}] });
     receipt({ username: 'beta', details: [{}, {}, {}] });
     receipt({ clientId: null });

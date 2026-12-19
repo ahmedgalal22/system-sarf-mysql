@@ -11,10 +11,8 @@ import { printHTML, buildPrintDocument } from './printEngine.js';
 import { ExcelService } from './excelService.js';
 import { ReceiptRepository } from './services/receiptRepository.js';
 import {
-  RECEIPT_PAYOUT_STATUS,
   ROW_DISBURSEMENT_STATUS,
   RECEIPT_PAYMENT_STATUS,
-  getPayoutStatusMeta,
   getRowDisbursementStatus,
   getRowDisbursementStatusLabel,
   validateRowDisbursementStatus,

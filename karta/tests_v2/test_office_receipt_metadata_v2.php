@@ -51,7 +51,7 @@ $db = new class extends PDO {
 $record = ReceiptRepository::findByIdReadOnly($db, 41);
 $expectedSql = [
     "SHOW COLUMNS FROM receipts LIKE 'payment_status'",
-    'ALTER TABLE receipts ADD COLUMN payment_status VARCHAR(20) DEFAULT NULL AFTER payout_status',
+    'ALTER TABLE receipts ADD COLUMN payment_status VARCHAR(20) DEFAULT NULL',
     "SHOW COLUMNS FROM receipts LIKE 'payment_status_paid_at'",
     'ALTER TABLE receipts ADD COLUMN payment_status_paid_at DATETIME(3) DEFAULT NULL AFTER payment_status',
     'SELECT * FROM receipts WHERE id = :id AND deleted_at IS NULL LIMIT 1',

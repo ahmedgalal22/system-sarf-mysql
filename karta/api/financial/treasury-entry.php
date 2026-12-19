@@ -56,7 +56,7 @@ try {
         if ($effect === 'salfa' && $clientId) {
             $unpaid = $receiptRepo->findAll($username, [
                 'client_id' => $clientId,
-                'payout_status' => 'unpaid',
+                'payment_status' => 'unpaid',
             ]);
             // findAll returns ORDER BY created_at DESC → first = latest
             if (!empty($unpaid)) {

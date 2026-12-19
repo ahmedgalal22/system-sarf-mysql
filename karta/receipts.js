@@ -16,7 +16,6 @@ import { ReceiptRepository } from './services/receiptRepository.js';
 import { ClientRepository } from './services/clientRepository.js';
 import { calculateRowNet, calculateReceiptTotals, shortageKgToTons } from './services/financialCalculator.js';
 import {
-  RECEIPT_PAYOUT_STATUS,
   ROW_DISBURSEMENT_STATUS,
   RECEIPT_PAYMENT_STATUS,
   getRowDisbursementStatus,
@@ -3137,7 +3136,7 @@ async function loadReceiptForEdit(receiptData) {
 
   const balEl           = document.getElementById('receiptBalance');
   const paidEl = document.getElementById('paidAmount');
-  const isPaid = String(receiptData.payout_status || RECEIPT_PAYOUT_STATUS.UNPAID) === RECEIPT_PAYOUT_STATUS.PAID;
+  const isPaid = String(receiptData.payment_status || RECEIPT_PAYMENT_STATUS.UNPAID) === RECEIPT_PAYMENT_STATUS.PAID;
 
   if (isPaid) {
     // "تم صرفه" — keep historical balance as saved (no live update)

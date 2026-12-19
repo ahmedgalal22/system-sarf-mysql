@@ -62,7 +62,6 @@ try {
             'client_id'        => $body['client_id'] ?? null,
             'client_type'      => $body['client_type'] ?? null,
             'client_name'      => $body['client_name'] ?? null,
-            'payout_status'    => $body['payout_status'] ?? 'unpaid',
             'payment_status'   => $body['payment_status'] ?? null,
             'paid_at'          => $body['paid_at'] ?? null,
             'account_type'     => $body['account_type'] ?? null,

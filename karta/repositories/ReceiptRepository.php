@@ -88,7 +88,6 @@ class ReceiptRepository {
     /**
      * Read a receipt row's saved disbursement status.
      * Defaults to 'unpaid' ('لم يتم صرفه') when a row does not yet have a row-level status.
-     * Never infers row status from receipt-level payout_status.
      */
     public static function getRowDisbursementStatus(array $row): string {
         $raw = $row['disbursement_status']
@@ -141,7 +140,7 @@ class ReceiptRepository {
      *      valid legacy `payment_status`, and all data rows agree on the exact same value,
      *      return that unanimous value.
      *   3. If legacy row-level values conflict or are missing, return the safe fallback
-     *      'unpaid' ('لم يتم دفعه'). Never infer payment status from `payout_status` or
+     *      'unpaid' ('لم يتم دفعه'). Never infer payment status from
      *      row-level disbursement fields (`disbursement_status`, `row_status`, `rowPayment`).
      */
     public static function getReceiptPaymentStatus(array $receipt): string {
@@ -478,7 +477,7 @@ class ReceiptRepository {
             }
             if (!$this->db->inTransaction()) {
                 $this->db->exec(
-                    'ALTER TABLE receipts ADD COLUMN payment_status VARCHAR(20) DEFAULT NULL AFTER payout_status'
+                    'ALTER TABLE receipts ADD COLUMN payment_status VARCHAR(20) DEFAULT NULL'
                 );
                 $this->hasPaymentStatusColumn = true;
                 return true;
@@ -592,9 +591,9 @@ class ReceiptRepository {
             $sql .= ' AND client_id = :client_id';
             $params[':client_id'] = $filters['client_id'];
         }
-        if (!empty($filters['payout_status'])) {
-            $sql .= ' AND payout_status = :payout_status';
-            $params[':payout_status'] = $filters['payout_status'];
+        if (!empty($filters['payment_status'])) {
+            $sql .= ' AND payment_status = :payment_status';
+            $params[':payment_status'] = $filters['payment_status'];
         }
         if (!empty($filters['from_date'])) {
             $sql .= ' AND receipt_date >= :from_date';
@@ -694,8 +693,7 @@ class ReceiptRepository {
             $whereBase .= ' AND receipt_number IN (' . implode(',', $placeholders) . ')';
         }
 
-        // Single-value row status filter ('paid' or 'unpaid') operates on individual rows,
-        // NOT on the receipt-level payout_status column.
+        // Single-value row status filter ('paid' or 'unpaid') operates on individual rows.
         $rawRowStatus = $params['row_status'] ?? ($params['payout_status'] ?? '');
         $rowStatusFilter = self::validateRowDisbursementStatus($rawRowStatus);
 
@@ -713,7 +711,7 @@ class ReceiptRepository {
         $sortAllowed = [
             'created_at'     => "created_at $sortDir, id $sortDir",
             'receipt_date'   => "receipt_date $sortDir, id $sortDir",
-            'paid_at'        => "CASE WHEN payout_status='paid' THEN 0 ELSE 1 END ASC, paid_at $sortDir, id $sortDir",
+            'paid_at'        => "CASE WHEN payment_status='paid' THEN 0 ELSE 1 END ASC, payment_status_paid_at $sortDir, id $sortDir",
             'receipt_number' => "CAST(receipt_number AS UNSIGNED) $sortDir, id $sortDir",
         ];
         $orderBy = $sortAllowed[$sortField] ?? $sortAllowed['created_at'];
@@ -1145,7 +1143,7 @@ class ReceiptRepository {
 
     /**
      * Insert a new receipt. All timestamps via MySQL NOW(3).
-     * Enforces initial unpaid state for receipt-level payment_status, payout_status,
+     * Enforces initial unpaid state for receipt-level payment_status
      * and all rows' disbursement_status, and assigns unique non-positional row_ids.
      */
     public function insertReceipt(array $data): array {
@@ -1153,11 +1151,6 @@ class ReceiptRepository {
             $validatedPay = self::validateReceiptPaymentStatus($data['payment_status']);
             if ($validatedPay === null || $validatedPay === 'paid') {
                 throw new InvalidArgumentException('لا يمكن إنشاء إيصال بحالة مدفوع مباشرة؛ يجب استخدام عملية تغيير حالة الدفع المعتمدة');
-            }
-        }
-        if (isset($data['payout_status']) && $data['payout_status'] !== null && $data['payout_status'] !== '') {
-            if (strtolower(trim((string)$data['payout_status'])) !== 'unpaid') {
-                throw new InvalidArgumentException('لا يمكن إنشاء إيصال بحالة صرف مدفوعة مباشرة');
             }
         }
         $paymentStatus = 'unpaid';
@@ -1170,14 +1163,14 @@ class ReceiptRepository {
                 'INSERT INTO receipts (
                     uuid, username, receipt_number, receipt_date,
                     client_id, client_type, client_name,
-                    payout_status, payment_status, paid_at, account_type,
+                    payment_status, paid_at, account_type,
                     total, net_due, net_total, paid, previous_balance, general_add,
                     `rows`, notes, shipping_number, request_id,
                     created_by, created_at, updated_at
                 ) VALUES (
                     :uuid, :username, :receipt_number, :receipt_date,
                     :client_id, :client_type, :client_name,
-                    :payout_status, :payment_status, :paid_at, :account_type,
+                    :payment_status, :paid_at, :account_type,
                     :total, :net_due, :net_total, :paid, :previous_balance, :general_add,
                     :rows, :notes, :shipping_number, :request_id,
                     :created_by, NOW(3), NOW(3)
@@ -1188,14 +1181,14 @@ class ReceiptRepository {
                 'INSERT INTO receipts (
                     uuid, username, receipt_number, receipt_date,
                     client_id, client_type, client_name,
-                    payout_status, paid_at, account_type,
+                    paid_at, account_type,
                     total, net_due, net_total, paid, previous_balance, general_add,
                     `rows`, notes, shipping_number, request_id,
                     created_by, created_at, updated_at
                 ) VALUES (
                     :uuid, :username, :receipt_number, :receipt_date,
                     :client_id, :client_type, :client_name,
-                    :payout_status, :paid_at, :account_type,
+                    :paid_at, :account_type,
                     :total, :net_due, :net_total, :paid, :previous_balance, :general_add,
                     :rows, :notes, :shipping_number, :request_id,
                     :created_by, NOW(3), NOW(3)
@@ -1211,7 +1204,6 @@ class ReceiptRepository {
             ':client_id'        => $data['client_id'] ?? null,
             ':client_type'      => $data['client_type'] ?? null,
             ':client_name'      => $data['client_name'] ?? null,
-            ':payout_status'    => $data['payout_status'] ?? 'unpaid',
             ':paid_at'          => $data['paid_at'] ?? null,
             ':account_type'     => $data['account_type'] ?? null,
             ':total'            => $data['total'] ?? 0,
@@ -1272,12 +1264,6 @@ class ReceiptRepository {
             $validatedPay = self::validateReceiptPaymentStatus($patch['payment_status']);
             if ($validatedPay === null || $validatedPay === 'paid') {
                 throw new InvalidArgumentException('لا يمكن تغيير حالة الدفع للإيصال من خلال تعديل الإيصال؛ يجب استخدام عملية تغيير حالة الدفع المعتمدة');
-            }
-        }
-        $savedPayout = strtolower(trim((string)($current['payout_status'] ?? 'unpaid')));
-        if ($savedPayout === 'unpaid' && array_key_exists('payout_status', $patch) && $patch['payout_status'] !== null && $patch['payout_status'] !== '') {
-            if (strtolower(trim((string)$patch['payout_status'])) !== 'unpaid') {
-                throw new InvalidArgumentException('لا يمكن تغيير حالة الصرف من خلال تعديل الإيصال');
             }
         }
 

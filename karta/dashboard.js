@@ -193,7 +193,7 @@ function _calculateRowDisbursementCents(row) {
  *     (`calculateRowOfficeDeduction` / `VehicleLedgerRepository::calculateRowNetAndSarfCents`).
  *   - Only counts non-separator rows whose row-level `disbursement_status` is `'paid'`
  *     (`getRowDisbursementStatus(row) === ROW_DISBURSEMENT_STATUS.PAID`), never inferring
- *     row disbursement from receipt-level `payment_status` or `payout_status`.
+ *     row disbursement from receipt-level `payment_status`.
  *   - Resolves each row's office against active offices via normalized `row.office` name
  *     with fallback to `row.office_id` (`VehicleLedgerRepository::resolveOfficeForRow`).
  *   - Reconciles against `receipt_row_disbursement` movements when provided: reversed

@@ -10,7 +10,7 @@
  *   3. FinancialService & TreasuryService preservation:
  *      - `updateReceipt()` preserves `_existing = await DBProvider.get('receipts', id)`
  *        and sends `updated_at` for optimistic concurrency control.
- *      - `deleteReceipt()` and `updateReceiptStatus()` operate without archive guards.
+ *      - `deleteReceipt()` operates without archive guards.
  *      - `getClientBalance()` and `TreasuryService.getSummary()` / `editEntry()` / `deleteEntry()`
  *        preserve exact live-ledger math and validation with zero `/archive/` requests.
  *   4. BackupRepository Phase 1 compatibility:
@@ -128,12 +128,9 @@ test('3. FinancialService and TreasuryService preserve optimistic concurrency an
     'updateReceipt() must preserve `updated_at: _existing?.updated_at ?? null` in the /financial/receipt-update.php payload'
   );
 
-  // Verify deleteReceipt() and updateReceiptStatus() removed the archive-only lookup
+  // Verify deleteReceipt() removed the archive-only lookup
   const deleteReceiptMatch = financialJs.match(/async function deleteReceipt\([\s\S]*?\n\}/);
   assert.ok(deleteReceiptMatch && !deleteReceiptMatch[0].includes('DBProvider.get(STORE.RECEIPTS'), 'deleteReceipt() should not perform unused archive-guard lookup');
-
-  const updateStatusMatch = financialJs.match(/async function updateReceiptStatus\([\s\S]*?\n\}/);
-  assert.ok(updateStatusMatch && !updateStatusMatch[0].includes('DBProvider.get(STORE.RECEIPTS'), 'updateReceiptStatus() should not perform unused archive-guard lookup');
 
   // Verify treasury.js removed ArchiveService while keeping ownership & editableEffects checks
   assert.ok(!treasuryJs.includes('ArchiveService'), 'treasury.js must not reference ArchiveService');

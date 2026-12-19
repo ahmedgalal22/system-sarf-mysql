@@ -399,7 +399,7 @@ test('4. Prevention of double-counting across duplicate receipts, duplicate rows
 });
 
 test('5. Receipt payment transitions and unrelated office/treasury movements do not inflate the metric', () => {
-  // Receipt is marked as PAID at the receipt level (تم دفعه), and payout_status is 'paid',
+  // Receipt is marked as PAID at the receipt level (تم دفعه),
   // but its rows have disbursement_status = 'unpaid' (لم يتم صرفه).
   const unpaidRowInPaidReceipt = {
     row_id: 'row-501',
@@ -419,7 +419,6 @@ test('5. Receipt payment transitions and unrelated office/treasury movements do 
       id: 'rec-500',
       receipt_date: '2026-10-25',
       payment_status: 'paid', // تم دفعه (receipt-level payment status)
-      payout_status: 'paid',
       net_due: 430000,
       rows: [unpaidRowInPaidReceipt],
     },

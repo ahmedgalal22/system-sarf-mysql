@@ -1710,7 +1710,7 @@ async function showOfficeDetails(id) {
  * Each row includes parent receipt metadata for display.
  * 
  * MySQL-ready: This will become:
- *   SELECT rr.*, r.receipt_number, r.client_name, r.payout_status
+ *   SELECT rr.*, r.receipt_number, r.client_name, r.payment_status
  *   FROM receipt_rows rr
  *   JOIN receipts r ON rr.receipt_id = r.id
  *   WHERE rr.office = ?
@@ -1734,7 +1734,7 @@ async function _getOfficeCards(office, options = {}) {
         receipt_id: receipt.id,
         receipt_number: receipt.receipt_number || '',
         client_name: receipt.client_name || '',
-        payout_status: receipt.payout_status || 'unpaid',
+        payment_status: receipt.payment_status || 'unpaid',
         receipt_date: receipt.receipt_date || '',
         row_index: i,
         _rowId: row._rowId || null,
@@ -1770,7 +1770,7 @@ function _renderOfficeCards(allCards) {
         const hay = [
           c.receipt_number, c.client_name, c.kartano, c.date, c.car,
           c.driver, c.loading, c.taktik, c.type, c.notes,
-          c.payout_status === 'paid' ? 'تم صرفه' : 'لم يتم صرفه',
+          c.payment_status === 'paid' ? 'تم صرفه' : 'لم يتم صرفه',
           String(c.weight), String(c.noloon),
         ].join(' ').toLowerCase();
         return hay.includes(query);
@@ -1825,7 +1825,7 @@ function _renderOfficeCards(allCards) {
       <td>${_text(c.loading)}</td>
       <td>${_text(c.taktik)}</td>
       <td>${_text(c.type)}</td>
-      <td>${statusLabel(c.payout_status)}</td>
+      <td>${statusLabel(c.payment_status)}</td>
       <td>${_text(c.notes)}</td>
     </tr>
   `).join('');

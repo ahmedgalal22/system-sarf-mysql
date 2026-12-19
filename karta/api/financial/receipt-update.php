@@ -2,12 +2,7 @@
 /**
  * POST /api/financial/receipt-update.php
  *
- * Two modes:
- *   UNPAID: BEGIN → reverse old ledger/treasury + update receipt + apply new → COMMIT
- *   PAID:   BEGIN → update receipt data ONLY (no financial reversal) → COMMIT
- *
- * Editing a paid receipt NEVER reverses or recreates payment entries.
- * Financial adjustments for paid receipts are handled separately.
+ * Atomic: BEGIN → update receipt + reconcile status movements + reverse/recreate receipt entries + sync office deductions/hamola → COMMIT
  */
 
 require_once __DIR__ . '/../../core/bootstrap.php';
@@ -42,7 +37,7 @@ try {
         // 1. Update receipt data under exclusive FOR UPDATE lock (also validates row IDs & status immutability)
         $patch = [];
         $allowed = ['receipt_date','client_id','client_type','client_name',
-                     'payout_status','payment_status','account_type',
+                     'payment_status','account_type',
                      'total','net_due','net_total','paid','previous_balance','general_add',
                      'rows','notes','shipping_number'];
         foreach ($allowed as $f) { if (array_key_exists($f, $body)) $patch[$f] = $body[$f]; }
@@ -55,7 +50,6 @@ try {
 
         $existing = $result['previous'] ?? $result['data'];
         $updated = $result['data'];
-        $isPaid = ($existing['payout_status'] ?? 'unpaid') === 'paid';
 
         // 2. Reconcile status-linked movements (row disbursements and receipt-level payment)
         $reconcileRes = $receiptRepo->reconcileStatusMovementsOnReceiptUpdate(
@@ -75,50 +69,46 @@ try {
             jsonError($reconcileRes['message'] ?? 'فشل تحديث القيود المالية للإيصال', 400);
         }
 
-        // 3. Reverse old receipt-creation entries — ONLY if legacy payout_status is unpaid
-        if (!$isPaid) {
-            $treasuryRepo->reverseByReference(strval($receiptId), 'receipt', $username);
-            $ledgerRepo->reverseByReference(strval($receiptId), 'receipt', $username);
-        }
+        // 3. Reverse old receipt-creation entries
+        $treasuryRepo->reverseByReference(strval($receiptId), 'receipt', $username);
+        $ledgerRepo->reverseByReference(strval($receiptId), 'receipt', $username);
 
-        // 4. Apply new receipt-creation entries — ONLY if legacy payout_status is unpaid
+        // 4. Apply new receipt-creation entries
         $ledgerResults = [];
         $treasuryResults = [];
-        if (!$isPaid) {
-            if (!empty($body['ledger_ops']) && is_array($body['ledger_ops'])) {
-                foreach ($body['ledger_ops'] as $op) {
-                    if (!is_array($op)) continue;
-                    $opType = $op['type'] ?? '';
-                    $opEffect = $op['effect'] ?? '';
-                    $opRefType = $op['reference_type'] ?? '';
-                    if ($opType === 'OFFICE_WITHDRAW_AUTO') continue;
-                    if (in_array($opRefType, [ReceiptRepository::REF_TYPE_ROW_DISBURSEMENT, ReceiptRepository::REF_TYPE_RECEIPT_PAYMENT], true)
-                        || in_array($opType, ['row_disbursement', 'receipt_payment', 'OFFICE_DEPOSIT'], true)
-                        || in_array($opEffect, ['row_disbursement', 'receipt_payout'], true)
-                    ) {
-                        throw new InvalidArgumentException('لا يمكن تمرير حركات حالة الصرف أو الدفع ضمن عمليات تعديل الإيصال');
-                    }
-                    $op['username'] = $username;
-                    $op['reference_type'] = 'receipt';
-                    $op['reference_id'] = strval($receiptId);
-                    $ledgerResults[] = $ledgerRepo->create($op);
+        if (!empty($body['ledger_ops']) && is_array($body['ledger_ops'])) {
+            foreach ($body['ledger_ops'] as $op) {
+                if (!is_array($op)) continue;
+                $opType = $op['type'] ?? '';
+                $opEffect = $op['effect'] ?? '';
+                $opRefType = $op['reference_type'] ?? '';
+                if ($opType === 'OFFICE_WITHDRAW_AUTO') continue;
+                if (in_array($opRefType, [ReceiptRepository::REF_TYPE_ROW_DISBURSEMENT, ReceiptRepository::REF_TYPE_RECEIPT_PAYMENT], true)
+                    || in_array($opType, ['row_disbursement', 'receipt_payment', 'OFFICE_DEPOSIT'], true)
+                    || in_array($opEffect, ['row_disbursement', 'receipt_payout'], true)
+                ) {
+                    throw new InvalidArgumentException('لا يمكن تمرير حركات حالة الصرف أو الدفع ضمن عمليات تعديل الإيصال');
                 }
+                $op['username'] = $username;
+                $op['reference_type'] = 'receipt';
+                $op['reference_id'] = strval($receiptId);
+                $ledgerResults[] = $ledgerRepo->create($op);
             }
-            if (!empty($body['treasury_ops']) && is_array($body['treasury_ops'])) {
-                foreach ($body['treasury_ops'] as $op) {
-                    if (!is_array($op)) continue;
-                    $opEffect = $op['effect'] ?? '';
-                    $opRefType = $op['reference_type'] ?? '';
-                    if (in_array($opRefType, [ReceiptRepository::REF_TYPE_ROW_DISBURSEMENT, ReceiptRepository::REF_TYPE_RECEIPT_PAYMENT], true)
-                        || in_array($opEffect, ['row_disbursement', 'receipt_payout'], true)
-                    ) {
-                        throw new InvalidArgumentException('لا يمكن تمرير حركات خزنة مرتبطة بحالة الصرف أو الدفع ضمن عمليات تعديل الإيصال');
-                    }
-                    $op['username'] = $username;
-                    $op['reference_type'] = 'receipt';
-                    $op['reference_id'] = strval($receiptId);
-                    $treasuryResults[] = $treasuryRepo->create($op);
+        }
+        if (!empty($body['treasury_ops']) && is_array($body['treasury_ops'])) {
+            foreach ($body['treasury_ops'] as $op) {
+                if (!is_array($op)) continue;
+                $opEffect = $op['effect'] ?? '';
+                $opRefType = $op['reference_type'] ?? '';
+                if (in_array($opRefType, [ReceiptRepository::REF_TYPE_ROW_DISBURSEMENT, ReceiptRepository::REF_TYPE_RECEIPT_PAYMENT], true)
+                    || in_array($opEffect, ['row_disbursement', 'receipt_payout'], true)
+                ) {
+                    throw new InvalidArgumentException('لا يمكن تمرير حركات خزنة مرتبطة بحالة الصرف أو الدفع ضمن عمليات تعديل الإيصال');
                 }
+                $op['username'] = $username;
+                $op['reference_type'] = 'receipt';
+                $op['reference_id'] = strval($receiptId);
+                $treasuryResults[] = $treasuryRepo->create($op);
             }
         }
 

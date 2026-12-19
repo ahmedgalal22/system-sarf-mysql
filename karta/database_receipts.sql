@@ -43,8 +43,7 @@ CREATE TABLE IF NOT EXISTS receipts (
   company_name      VARCHAR(200)  DEFAULT NULL,
   company_phone     VARCHAR(50)   DEFAULT NULL,
 
-  -- Payout state (managed by client financial engine)
-  payout_status             ENUM('paid','unpaid','partial','cancelled') NOT NULL DEFAULT 'unpaid',
+  -- Payment state (managed by server transition API)
   payment_status            VARCHAR(20)   DEFAULT NULL,
   payment_status_paid_at    DATETIME(3)   DEFAULT NULL,
   paid_at                   DATETIME(3)   DEFAULT NULL,
@@ -83,7 +82,6 @@ CREATE TABLE IF NOT EXISTS receipts (
   INDEX idx_username (username),
   INDEX idx_client (client_id),
   INDEX idx_date (receipt_date),
-  INDEX idx_status (payout_status),
   INDEX idx_deleted (deleted_at),
   INDEX idx_created (created_at),
   INDEX idx_updated (updated_at)

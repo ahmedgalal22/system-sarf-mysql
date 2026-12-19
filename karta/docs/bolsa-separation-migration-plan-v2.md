@@ -79,7 +79,6 @@ Prefer REUSE of existing infrastructure over duplication whenever possible.
 **REUSE** (import from existing external modules):
 - CSS classes — all existing `.record-card`, `.summary-card`, `.summary-grid`, `.filter-grid`, `.range-toolbar`, `.all-list`, `.empty-state`, emerald theme classes, and any other generic layout classes in `styles.css`. No duplicate CSS.
 - External modules — `Money` (money.js), `DateUtils` (dateUtils.js), `printHTML` (printEngine.js), `FinancialService` (financial.js), `ReceiptsModule` (receipts.js), `ClientRepository` (clientRepository.js), `loadBolsaForEdit` (bolsas.js), `ExcelService` (excelService.js). These are already in separate modules. Import normally.
-- Constants — `RECEIPT_PAYOUT_STATUS`, `getPayoutStatusMeta` if needed.
 
 **DUPLICATE temporarily** (copy into `allBolsas.js` — only for functions defined inside `allReceipts.js`):
 - Bolsa-specific logic: `_enrichBolsasWithAgentName`, `getBolsaCardsFiltered`, `_bolsaRowMatchesFilters`, `summarizeBolsas`, `getBolsaRows/Weight/Ohda/Dokhan`, `renderBolsasControls`, `renderBolsaList`, `printSingleBolsa`, `buildBolsaPrintBlock`

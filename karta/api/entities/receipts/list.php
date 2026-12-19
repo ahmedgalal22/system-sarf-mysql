@@ -4,7 +4,7 @@
  *
  * Returns receipts for the authenticated user.
  * Deterministic ordering: created_at DESC, id DESC.
- * Supports filters: client_id, payout_status, from_date, to_date.
+ * Supports filters: client_id, payment_status, from_date, to_date.
  */
 
 require_once __DIR__ . '/../../../core/bootstrap.php';
@@ -18,7 +18,7 @@ try {
     $repo->requirePaymentStatusPaidAtColumn();
 
     $filters = [];
-    foreach (['client_id', 'payout_status', 'from_date', 'to_date', 'receipt_number'] as $key) {
+    foreach (['client_id', 'payment_status', 'from_date', 'to_date', 'receipt_number'] as $key) {
         $val = sanitizeString($_GET[$key] ?? null);
         if ($val !== '') $filters[$key] = $val;
     }

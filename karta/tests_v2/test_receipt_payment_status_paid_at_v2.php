@@ -220,7 +220,7 @@ $otherLegacyDb = new ReceiptPaidAtPDO(paymentPaidAtReceipt('unpaid', null), []);
 new ReceiptRepository($otherLegacyDb);
 paymentPaidAtAssert(
     $otherLegacyDb->schemaChanges === [
-        'ALTER TABLE receipts ADD COLUMN payment_status VARCHAR(20) DEFAULT NULL AFTER payout_status',
+        'ALTER TABLE receipts ADD COLUMN payment_status VARCHAR(20) DEFAULT NULL',
         'ALTER TABLE receipts ADD COLUMN payment_status_paid_at DATETIME(3) DEFAULT NULL AFTER payment_status',
     ],
     'A schema check on one PDO must not suppress either migration on another PDO'

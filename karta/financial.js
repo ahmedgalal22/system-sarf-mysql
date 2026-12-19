@@ -24,7 +24,6 @@
  */
 
 import { Money } from './money.js';
-import { RECEIPT_PAYOUT_STATUS, normalizePayoutStatus } from './constants/payoutStatus.js';
 import { DateUtils } from './dateUtils.js';
 import { DBProvider } from './services/dbProvider.js';
 import { ReceiptRepository } from './services/receiptRepository.js';
@@ -51,11 +50,6 @@ const OFFICE_LEDGER_TYPES = Object.freeze({
 // _uuid imported from utils/idGenerator.js
 
 // ─── INTERNAL HELPERS ──────────────────────────────────────────────────────────
-
-function _normalizePayoutStatus(value) {
-  if (value == null) return null;
-  return normalizePayoutStatus(value);
-}
 
 function _toKey(value) {
   return String(value || '').trim().toLowerCase();
@@ -277,7 +271,6 @@ async function createReceipt(username, data, extraOps = []) {
   const clean = _validate(data);
 
   const firstDataRow = (Array.isArray(data.rows) ? data.rows : []).find(r => r && r._type !== 'separator') || null;
-  const payout_status = _normalizePayoutStatus(data.payout_status) || RECEIPT_PAYOUT_STATUS.UNPAID;
   const receiptOp = {
     op: 'add', store: STORE.RECEIPTS,
     payload: {
@@ -290,7 +283,6 @@ async function createReceipt(username, data, extraOps = []) {
       account_type : clean.account_type,
       receipt_date : clean.receipt_date,
       receipt_number: data.receipt_number ?? null,
-      payout_status : payout_status,
       ...(data.payment_status ? { payment_status: data.payment_status } : {}),
       rows         : data.rows ?? [],
       total        : clean.total,
@@ -348,7 +340,6 @@ async function updateReceipt(username, id, data, extraOps = []) {
 
   const clean    = _validate(data);
   const firstDataRow = (Array.isArray(data.rows) ? data.rows : []).find(r => r && r._type !== 'separator') || null;
-  const payout_status = _normalizePayoutStatus(data.payout_status);
   const updateOp = {
     op: 'update', store: STORE.RECEIPTS, id,
     patch: {
@@ -360,7 +351,6 @@ async function updateReceipt(username, id, data, extraOps = []) {
       account_type : clean.account_type,
       receipt_date : clean.receipt_date,
       receipt_number: data.receipt_number ?? null,
-      ...(payout_status !== null ? { payout_status } : {}),
       ...(data.payment_status !== undefined ? { payment_status: data.payment_status } : {}),
       rows         : data.rows ?? [],
       total        : clean.total,
@@ -449,27 +439,6 @@ async function deleteReceipt(username, id, extraOps = []) {
       ledger_count: txResult.ledger_count,
     },
   };
-}
-
-// ─── PUBLIC: updateReceiptStatus ─────────────────────────────────────────────
-
-async function updateReceiptStatus(username, receiptId, status) {
-  if (!username) throw new Error('[FinancialService:updateReceiptStatus] username is required.');
-  if (!receiptId) throw new Error('[FinancialService:updateReceiptStatus] receiptId is required.');
-
-  const normalized = _normalizePayoutStatus(status);
-  if (!normalized) {
-    throw new Error('[FinancialService:updateReceiptStatus] status must be paid or unpaid.');
-  }
-
-  const apiRes = await ApiClient.post('/financial/receipt-status.php', {
-    receipt_id: receiptId,
-    status: normalized,
-  });
-  if (!apiRes.success) throw new Error(apiRes.message || 'فشل تغيير حالة الإيصال');
-
-  const result = apiRes.data;
-  return Money.decimalizeRecord(result.receipt);
 }
 
 /**
@@ -948,7 +917,6 @@ export const FinancialService = Object.freeze({
   createClientBalanceEntry,
   createOfficeDeposit,
   resolveHamolaPrice,
-  updateReceiptStatus,
   updateReceiptRowStatus,
   updateReceiptPaymentStatus,
   extractLedgerEntryDateIso,

@@ -81,7 +81,7 @@ try {
                 $targetReceiptId = $existing['receipt_number'] ?? null;
                 if ($targetReceiptId) {
                     $target = $receiptRepo->findById(intval($targetReceiptId));
-                    if ($target && $target['deleted_at'] === null && ($target['payout_status'] ?? '') !== 'paid') {
+                    if ($target && $target['deleted_at'] === null && ($target['payment_status'] ?? '') !== 'paid') {
                         $currentPaid = intval($target['paid'] ?? 0);
                         $netTotal = intval($target['net_total'] ?? 0);
                         // delta > 0: advance increased → reduce paid more
