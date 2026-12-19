@@ -415,6 +415,13 @@ function _ledgerNote(entry) {
   if (refType === 'salfa') {
     return note || 'دفعة من المستحق';
   }
+  // Owner deduction — keep legacy stored notes readable under the current visible label.
+  if (refType === 'owner_deduction') {
+    const cleanNote = String(note || '').trim();
+    if (!cleanNote || cleanNote === 'خصم' || cleanNote === 'تنزيل') return 'تنزيل';
+    if (cleanNote.startsWith('خصم — ')) return 'تنزيل — ' + cleanNote.slice('خصم — '.length);
+    return cleanNote;
+  }
   // Office entries
   if (type === 'OFFICE_DEPOSIT') return note || 'إيداع مكتب';
   if (type === 'OFFICE_WITHDRAW_AUTO') {

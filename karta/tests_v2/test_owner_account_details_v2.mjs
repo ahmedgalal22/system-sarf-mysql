@@ -1316,6 +1316,28 @@ test('Owner statement labels receipt save and paid movements without changing am
   assert.equal(http.mock.calls.filter(call => call.arguments[1].method !== 'GET').length, 2);
 });
 
+test('Owner statement displays owner_deduction movements as تنزيل without changing stored notes', async () => {
+  resetMockServer();
+  const opening = mockLedgerEntries[0];
+  mockLedgerEntries.push(
+    { ...opening, id: 101, date: '2026-06-15', applied_at: '2026-06-15 11:30:00',
+      type: 'withdraw', reference_type: 'owner_deduction', amount: -375,
+      note: 'خصم — تأمين سيارة' },
+    { ...opening, id: 102, date: '2026-06-16', applied_at: '2026-06-16 12:00:00',
+      type: 'withdraw', reference_type: 'owner_deduction', amount: -125,
+      note: 'خصم' },
+  );
+
+  const storedNotes = mockLedgerEntries.slice(1).map(entry => entry.note);
+  await showOwnerDetails('1', 'owner');
+
+  const rows = Array.from(document.getElementById('clientLedgerBody').rows);
+  assert.ok(rows.some(row => row.cells[3].textContent === 'تنزيل — تأمين سيارة'));
+  assert.ok(rows.some(row => row.cells[3].textContent === 'تنزيل'));
+  assert.deepEqual(mockLedgerEntries.slice(1).map(entry => entry.note), storedNotes,
+    'Display labels must not rewrite persisted ledger notes');
+});
+
 test('Owner statement prints only the displayed movement rows and applied period, separately from the date controls', async () => {
   resetMockServer();
   mockOwners[0].name = 'محمود & شركاه';
