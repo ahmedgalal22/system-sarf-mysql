@@ -1,6 +1,6 @@
 /**
  * financialCalculator.js — Shared Financial Calculation Layer
- * Ensures absolute consistency of money math between UI, local IndexedDB, and future MySQL databases.
+ * Ensures absolute consistency of money math between the UI and the MySQL backend.
  */
 
 import { Money } from '../money.js';

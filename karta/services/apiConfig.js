@@ -1,7 +1,7 @@
 /**
  * apiConfig.js — Server connection configuration
  * ─────────────────────────────────────────────────────────────────────────────
- * Controls whether the system uses IndexedDB (LOCAL) or PHP API (SERVER).
+ * Tracks the active data mode sentinel: pre-verification startup (LOCAL) or PHP API (SERVER).
  *
  * RULE: The system operates in ONE mode only — never both simultaneously.
  *       MODE is set once at startup and does not change during a session.
@@ -9,7 +9,7 @@
  */
 
 const DATA_MODE = Object.freeze({
-  LOCAL:  'LOCAL',   // IndexedDB — current default
+  LOCAL:  'LOCAL',   // Startup sentinel before SERVER verification (no IndexedDB backend exists)
   SERVER: 'SERVER',  // PHP + MySQL via REST API
 });
 

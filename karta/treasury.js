@@ -180,15 +180,11 @@ const EFFECTS = TREASURY_EFFECT;
 // _uuid imported from utils/idGenerator.js
 
 /**
- * Normalize a treasury/ledger entry ID to the correct IndexedDB key type.
+ * Normalize a treasury/ledger entry ID from string to number when applicable.
  *
- * Treasury and vehicle_ledger stores use autoIncrement: true, which means
- * IndexedDB generates INTEGER keys (1, 2, 3...).  IDBObjectStore.get()
- * uses strict type matching — get("3") !== get(3).
- *
- * HTML data-attributes (dataset.id) always return STRINGS.
- * This function converts "3" → 3 for integer-keyed stores,
- * while preserving UUID strings as-is for string-keyed stores.
+ * HTML data-attributes (dataset.id) always return strings.
+ * This function converts numeric strings (e.g. "3" → 3) to numbers,
+ * while preserving UUID or non-numeric strings as-is.
  */
 function _toEntryId(raw) {
   if (raw == null) return null;

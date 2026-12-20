@@ -7,7 +7,7 @@
  * IF ANY CHECK FAILS:
  *   → System remains in LOCAL mode
  *   → No data loss
- *   → No error to user (silent degradation)
+ *   → Subsequent DBProvider calls fail explicitly because no IndexedDB backend exists
  * ─────────────────────────────────────────────────────────────────────────────
  */
 

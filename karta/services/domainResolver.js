@@ -2,7 +2,7 @@
  * domainResolver.js — Domain Resolution Engine
  * ─────────────────────────────────────────────────────────────────────────────
  * Given a domain name and operation type, returns:
- *   - which transport to use (IndexedDB or API)
+ *   - which transport label to return ('API' or legacy 'INDEXEDDB'; no IDB adapter exists)
  *   - whether the operation is allowed
  *   - the API path (if server-routed)
  *
@@ -15,7 +15,7 @@ import { isServerMode } from './apiConfig.js';
 
 /**
  * @typedef {Object} DomainResolution
- * @property {'INDEXEDDB'|'API'} transport — where to route the operation
+ * @property {'INDEXEDDB'|'API'} transport — 'API' for MySQL; legacy 'INDEXEDDB' has no active adapter
  * @property {boolean} allowed — whether the operation is permitted
  * @property {string|null} apiPath — API base path (if transport is API)
  * @property {string|null} reason — why blocked (if not allowed)
@@ -32,7 +32,7 @@ import { isServerMode } from './apiConfig.js';
 export function resolveDomain(storeName, operation = 'read') {
   const domain = getDomain(storeName);
 
-  // Unknown domain — default to local IndexedDB (backward compatible)
+  // Unknown domain — returns legacy 'INDEXEDDB' label (no IDB adapter/fallback exists; DBProvider throws)
   if (!domain) {
     return {
       transport: 'INDEXEDDB',
@@ -67,7 +67,7 @@ export function resolveDomain(storeName, operation = 'read') {
     };
   }
 
-  // ── CLIENT-OWNED or SERVER mode not active: use IndexedDB ──
+  // ── CLIENT-OWNED or SERVER mode not active: return legacy 'INDEXEDDB' label (no IDB adapter exists) ──
   return {
     transport: 'INDEXEDDB',
     allowed: true,

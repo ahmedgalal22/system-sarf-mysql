@@ -1,7 +1,7 @@
 /**
  * dashboard.js — لوحة التحكم / Dashboard العميل
  * Completely isolated from core financial operations, read-only to existing data,
- * and maintains an independent Primary Capital Treasury store in IndexedDB.
+ * and manages Primary Capital Treasury records in MySQL via DashboardRepository.
  */
 
 import { Money } from './money.js';

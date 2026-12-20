@@ -8,8 +8,8 @@
  * RULES:
  *   - DBProvider does NOT decide storage — domainResolver does
  *   - SERVER writes fail explicitly — NEVER fall back to IndexedDB
- *   - SERVER reads fall back to IndexedDB on network failure
- *   - Unknown domains default to IndexedDB (backward compatible)
+ *   - SERVER reads fail explicitly — no IndexedDB fallback exists
+ *   - Unknown domains resolve to the legacy 'INDEXEDDB' label and throw (no IDB store exists)
  *   - IMMUTABLE domains block writes
  * ─────────────────────────────────────────────────────────────────────────────
  */
@@ -160,7 +160,7 @@ async function transaction(opsOrCallback, meta) {
       }
     }
   }
-  // Safe: proceed to IndexedDB
+  // No IndexedDB transaction provider exists in this application
   throw new Error('[DBProvider] No IDB transaction support');
 }
 
