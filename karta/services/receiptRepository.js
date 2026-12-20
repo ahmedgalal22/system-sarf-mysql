@@ -18,13 +18,14 @@ async function _withReceiptLock(receiptId, fn) {
   const next = new Promise((resolve) => {
     release = resolve;
   });
-  _rowStatusLocks.set(key, prev.then(() => next, () => next));
+  const tail = prev.then(() => next, () => next);
+  _rowStatusLocks.set(key, tail);
   await prev.catch(() => {});
   try {
     return await fn();
   } finally {
     release();
-    if (_rowStatusLocks.get(key) === next) {
+    if (_rowStatusLocks.get(key) === tail) {
       _rowStatusLocks.delete(key);
     }
   }
