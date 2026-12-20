@@ -467,33 +467,6 @@ async function updateReceiptPaymentStatus(username, receiptId, paymentStatus) {
   return ReceiptRepository.updateReceiptPaymentStatus(receiptId, paymentStatus, { username });
 }
 
-// ─── PUBLIC: rebuildVehicleBalance ────────────────────────────────────────────
-
-async function rebuildVehicleBalance(vehicle_id) {
-  if (!vehicle_id) throw new Error('[FinancialService:rebuildVehicleBalance] vehicle_id is required.');
-
-  const allEntries = await DBProvider.getByIndex(STORE.LEDGER, 'by_vehicle', vehicle_id);
-  const active     = allEntries.filter(e => !dbBool(e.is_reversed) && e.deleted_at === null);
-
-  let deposit_total  = 0;
-  let withdraw_total = 0;
-
-  for (const entry of active) {
-    if (entry.type === 'deposit')  deposit_total  += Number(entry.amount) || 0;
-    if (entry.type === 'withdraw') withdraw_total += Number(entry.amount) || 0;
-  }
-
-  const balance = deposit_total - withdraw_total;
-
-  return {
-    vehicle_id,
-    balance        : Money.toDecimal(balance),
-    deposit_total  : Money.toDecimal(deposit_total),
-    withdraw_total : Money.toDecimal(withdraw_total),
-    entry_count    : active.length,
-  };
-}
-
 // ─── PUBLIC: rebuildTreasuryBalance ───────────────────────────────────────────
 
 async function rebuildTreasuryBalance(account_type = null) {
@@ -910,7 +883,6 @@ export const FinancialService = Object.freeze({
   createReceipt,
   updateReceipt,
   deleteReceipt,
-  rebuildVehicleBalance,
   rebuildTreasuryBalance,
   getClientBalance,
   getClientLedger,
