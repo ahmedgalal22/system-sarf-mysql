@@ -11,15 +11,11 @@
 
 require_once __DIR__ . '/../../core/bootstrap.php';
 require_once __DIR__ . '/../../api/middleware/auth.php';
-require_once __DIR__ . '/../../repositories/ReceiptRepository.php';
 
 if (!isMethod('GET')) jsonMethodNotAllowed('GET');
 
 try {
     $db = getDB();
-    // Preserve compatibility with existing databases where the repository's nullable
-    // payment_status column has not yet been added.
-    new ReceiptRepository($db);
 
     // Count receipts, independent of payout state and receipt detail rows.
     // Binary grouping preserves the exact client_type:client_id key semantics used below.

@@ -84,7 +84,6 @@ try {
     ];
 
     $repo = new ReceiptRepository(getDB());
-    $repo->requirePaymentStatusPaidAtColumn();
     $result = $repo->search($authUser['username'], $params);
 
     // ── Build response ───────────────────────────────────────────────────

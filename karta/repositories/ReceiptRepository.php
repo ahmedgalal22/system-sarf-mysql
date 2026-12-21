@@ -451,97 +451,22 @@ class ReceiptRepository {
     }
 
     private PDO $db;
-    // Schema observations belong to this repository's PDO connection, never the class.
-    private ?bool $hasPaymentStatusColumn = null;
-    private ?bool $hasPaymentStatusPaidAtColumn = null;
 
     public function __construct(PDO $db) {
         $this->db = $db;
-        $this->ensurePaymentStatusColumn();
-        $this->ensurePaymentStatusPaidAtColumn();
-    }
-
-    /**
-     * Check whether the `receipts` table has a `payment_status` column, adding it
-     * non-destructively (`VARCHAR(20) DEFAULT NULL`) when not inside an active transaction.
-     */
-    private function ensurePaymentStatusColumn(): bool {
-        if ($this->hasPaymentStatusColumn === true) {
-            return true;
-        }
-        try {
-            $stmt = $this->db->query("SHOW COLUMNS FROM receipts LIKE 'payment_status'");
-            if ($stmt && $stmt->fetch()) {
-                $this->hasPaymentStatusColumn = true;
-                return true;
-            }
-            if (!$this->db->inTransaction()) {
-                $this->db->exec(
-                    'ALTER TABLE receipts ADD COLUMN payment_status VARCHAR(20) DEFAULT NULL'
-                );
-                $this->hasPaymentStatusColumn = true;
-                return true;
-            }
-            return false;
-        } catch (Throwable $e) {
-            // Safe fallback if column cannot be added in this context
-            $this->hasPaymentStatusColumn = false;
-            return false;
-        }
-    }
-
-    /**
-     * Add the dedicated receipt-level payment transition timestamp on older schemas.
-     * DDL is attempted only outside an active transaction and the nullable column is
-     * never inferred from or synchronized with any other timestamp.
-     */
-    private function ensurePaymentStatusPaidAtColumn(): bool {
-        if ($this->hasPaymentStatusPaidAtColumn === true) {
-            return true;
-        }
-        try {
-            $stmt = $this->db->query("SHOW COLUMNS FROM receipts LIKE 'payment_status_paid_at'");
-            if ($stmt && $stmt->fetch()) {
-                $this->hasPaymentStatusPaidAtColumn = true;
-                return true;
-            }
-            if (!$this->db->inTransaction()) {
-                $this->db->exec(
-                    'ALTER TABLE receipts ADD COLUMN payment_status_paid_at DATETIME(3) DEFAULT NULL AFTER payment_status'
-                );
-                $this->hasPaymentStatusPaidAtColumn = true;
-                return true;
-            }
-            return false;
-        } catch (Throwable $e) {
-            // Safe fallback when the schema cannot be extended in this context.
-            $this->hasPaymentStatusPaidAtColumn = false;
-            return false;
-        }
-    }
-
-    /** Require the nullable payment timestamp schema before receipt reads. */
-    public function requirePaymentStatusPaidAtColumn(): void {
-        if (!$this->ensurePaymentStatusPaidAtColumn()) {
-            throw new RuntimeException('Receipt payment timestamp schema is unavailable');
-        }
     }
 
     // ── READ ──────────────────────────────────────────────────────────────
 
     public function findById(int $id): ?array {
-        $this->requirePaymentStatusPaidAtColumn();
         return $this->findByIdRow($id);
     }
 
     /**
-     * Single-record GETs share the repository's schema assurance but perform only a SELECT
-     * against receipt data. Refuse to query if the required nullable column could not be added.
+     * Read-only single-record lookup wrapper; performs only a SELECT and normalizes the row.
      */
     public static function findByIdReadOnly(PDO $db, int $id): ?array {
-        $repository = new self($db);
-        $repository->requirePaymentStatusPaidAtColumn();
-        return $repository->findByIdRow($id);
+        return (new self($db))->findByIdRow($id);
     }
 
     private function findByIdRow(int $id): ?array {
@@ -1156,45 +1081,24 @@ class ReceiptRepository {
         $paymentStatus = 'unpaid';
         $cleanRows = self::prepareRowsForCreate($data['rows'] ?? []);
         $cleanRows = $this->attachOfficeIdsToRows($cleanRows, (string)($data['username'] ?? ''));
-        $hasPayCol = $this->ensurePaymentStatusColumn();
 
-        if ($hasPayCol) {
-            $stmt = $this->db->prepare(
-                'INSERT INTO receipts (
-                    uuid, username, receipt_number, receipt_date,
-                    client_id, client_type, client_name,
-                    payment_status, paid_at, account_type,
-                    total, net_due, net_total, paid, previous_balance, general_add,
-                    `rows`, notes, shipping_number, request_id,
-                    created_by, created_at, updated_at
-                ) VALUES (
-                    :uuid, :username, :receipt_number, :receipt_date,
-                    :client_id, :client_type, :client_name,
-                    :payment_status, :paid_at, :account_type,
-                    :total, :net_due, :net_total, :paid, :previous_balance, :general_add,
-                    :rows, :notes, :shipping_number, :request_id,
-                    :created_by, NOW(3), NOW(3)
-                )'
-            );
-        } else {
-            $stmt = $this->db->prepare(
-                'INSERT INTO receipts (
-                    uuid, username, receipt_number, receipt_date,
-                    client_id, client_type, client_name,
-                    paid_at, account_type,
-                    total, net_due, net_total, paid, previous_balance, general_add,
-                    `rows`, notes, shipping_number, request_id,
-                    created_by, created_at, updated_at
-                ) VALUES (
-                    :uuid, :username, :receipt_number, :receipt_date,
-                    :client_id, :client_type, :client_name,
-                    :paid_at, :account_type,
-                    :total, :net_due, :net_total, :paid, :previous_balance, :general_add,
-                    :rows, :notes, :shipping_number, :request_id,
-                    :created_by, NOW(3), NOW(3)
-                )'
-            );
-        }
+        $stmt = $this->db->prepare(
+            'INSERT INTO receipts (
+                uuid, username, receipt_number, receipt_date,
+                client_id, client_type, client_name,
+                payment_status, paid_at, account_type,
+                total, net_due, net_total, paid, previous_balance, general_add,
+                `rows`, notes, shipping_number, request_id,
+                created_by, created_at, updated_at
+            ) VALUES (
+                :uuid, :username, :receipt_number, :receipt_date,
+                :client_id, :client_type, :client_name,
+                :payment_status, :paid_at, :account_type,
+                :total, :net_due, :net_total, :paid, :previous_balance, :general_add,
+                :rows, :notes, :shipping_number, :request_id,
+                :created_by, NOW(3), NOW(3)
+            )'
+        );
 
         $bind = [
             ':uuid'             => $data['uuid'],
@@ -1204,6 +1108,7 @@ class ReceiptRepository {
             ':client_id'        => $data['client_id'] ?? null,
             ':client_type'      => $data['client_type'] ?? null,
             ':client_name'      => $data['client_name'] ?? null,
+            ':payment_status'   => $paymentStatus,
             ':paid_at'          => $data['paid_at'] ?? null,
             ':account_type'     => $data['account_type'] ?? null,
             ':total'            => $data['total'] ?? 0,
@@ -1218,9 +1123,6 @@ class ReceiptRepository {
             ':request_id'       => $data['request_id'] ?? null,
             ':created_by'       => $data['created_by'] ?? null,
         ];
-        if ($hasPayCol) {
-            $bind[':payment_status'] = $paymentStatus;
-        }
 
         $stmt->execute($bind);
 
@@ -1381,26 +1283,15 @@ class ReceiptRepository {
             return ['code' => self::RESULT_ROW_NOT_FOUND, 'data' => null, 'row' => null];
         }
 
-        if ($this->ensurePaymentStatusColumn()) {
-            $updStmt = $this->db->prepare(
-                'UPDATE receipts SET `rows` = :rows, payment_status = :payment_status, updated_by = :updated_by, updated_at = NOW(3) WHERE id = :id'
-            );
-            $updStmt->execute([
-                ':rows'           => json_encode($rows, JSON_UNESCAPED_UNICODE),
-                ':payment_status' => $preservedPaymentStatus,
-                ':updated_by'     => $username,
-                ':id'             => $receiptId,
-            ]);
-        } else {
-            $updStmt = $this->db->prepare(
-                'UPDATE receipts SET `rows` = :rows, updated_by = :updated_by, updated_at = NOW(3) WHERE id = :id'
-            );
-            $updStmt->execute([
-                ':rows'       => json_encode($rows, JSON_UNESCAPED_UNICODE),
-                ':updated_by' => $username,
-                ':id'         => $receiptId,
-            ]);
-        }
+        $updStmt = $this->db->prepare(
+            'UPDATE receipts SET `rows` = :rows, payment_status = :payment_status, updated_by = :updated_by, updated_at = NOW(3) WHERE id = :id'
+        );
+        $updStmt->execute([
+            ':rows'           => json_encode($rows, JSON_UNESCAPED_UNICODE),
+            ':payment_status' => $preservedPaymentStatus,
+            ':updated_by'     => $username,
+            ':id'             => $receiptId,
+        ]);
 
         $updatedReceipt = $this->findById($receiptId);
 
@@ -1824,26 +1715,15 @@ class ReceiptRepository {
         $rows[$targetIndex]['status_updated_at']   = $now;
         $updatedRow = $rows[$targetIndex];
 
-        if ($this->ensurePaymentStatusColumn()) {
-            $updStmt = $this->db->prepare(
-                'UPDATE receipts SET `rows` = :rows, payment_status = :payment_status, updated_by = :updated_by, updated_at = NOW(3) WHERE id = :id'
-            );
-            $updStmt->execute([
-                ':rows'           => json_encode($rows, JSON_UNESCAPED_UNICODE),
-                ':payment_status' => $preservedPaymentStatus,
-                ':updated_by'     => $username,
-                ':id'             => $receiptId,
-            ]);
-        } else {
-            $updStmt = $this->db->prepare(
-                'UPDATE receipts SET `rows` = :rows, updated_by = :updated_by, updated_at = NOW(3) WHERE id = :id'
-            );
-            $updStmt->execute([
-                ':rows'       => json_encode($rows, JSON_UNESCAPED_UNICODE),
-                ':updated_by' => $username,
-                ':id'         => $receiptId,
-            ]);
-        }
+        $updStmt = $this->db->prepare(
+            'UPDATE receipts SET `rows` = :rows, payment_status = :payment_status, updated_by = :updated_by, updated_at = NOW(3) WHERE id = :id'
+        );
+        $updStmt->execute([
+            ':rows'           => json_encode($rows, JSON_UNESCAPED_UNICODE),
+            ':payment_status' => $preservedPaymentStatus,
+            ':updated_by'     => $username,
+            ':id'             => $receiptId,
+        ]);
 
         return [
             'code'     => self::RESULT_OK,
@@ -1970,10 +1850,6 @@ class ReceiptRepository {
                 'treasury'       => $pairCheck['treasury'][0] ?? null,
                 'ledger'         => $pairCheck['ledger'][0] ?? null,
             ];
-        }
-
-        if (!$this->ensurePaymentStatusColumn() || !$this->ensurePaymentStatusPaidAtColumn()) {
-            throw new RuntimeException('تعذر تجهيز أعمدة حالة الدفع للإيصال');
         }
 
         $now = (new DateTime('now', new DateTimeZone('Africa/Cairo')))->format('Y-m-d H:i:s.v');

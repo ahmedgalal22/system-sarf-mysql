@@ -15,7 +15,6 @@ if (!isMethod('GET')) jsonMethodNotAllowed('GET');
 
 try {
     $repo = new ReceiptRepository(getDB());
-    $repo->requirePaymentStatusPaidAtColumn();
 
     $filters = [];
     foreach (['client_id', 'payment_status', 'from_date', 'to_date', 'receipt_number'] as $key) {

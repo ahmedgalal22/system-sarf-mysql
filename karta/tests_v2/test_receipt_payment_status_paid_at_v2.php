@@ -30,20 +30,6 @@ function paymentPaidAtReceipt(string $status, ?string $paidAt, array $rows = [])
     ];
 }
 
-final class ReceiptPaidAtColumnStatement extends PDOStatement {
-    private bool $exists;
-
-    public function __construct(bool $exists) { $this->exists = $exists; }
-
-    public function fetch(
-        int $mode = PDO::FETCH_DEFAULT,
-        int $cursorOrientation = PDO::FETCH_ORI_NEXT,
-        int $cursorOffset = 0
-    ): mixed {
-        return $this->exists ? ['Field' => 'payment_status'] : false;
-    }
-}
-
 final class ReceiptPaidAtStatement extends PDOStatement {
     private ReceiptPaidAtPDO $db;
     private string $query;
@@ -73,57 +59,63 @@ final class ReceiptPaidAtStatement extends PDOStatement {
 
 final class ReceiptPaidAtPDO extends PDO {
     public array $receipt;
-    public array $columns;
     public array $schemaChanges = [];
     public array $preparedSql = [];
     public array $executedSql = [];
     public array $operations = [];
-    public bool $failSchemaChanges = false;
+    public int $lastId = 41;
 
-    public function __construct(array $receipt, array $columns = ['payment_status', 'payment_status_paid_at']) {
+    public function __construct(array $receipt) {
         $this->receipt = $receipt;
-        $this->columns = $columns;
     }
 
     public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false {
         $this->operations[] = ['query', $query];
-        if (preg_match("/SHOW COLUMNS FROM receipts LIKE '([^']+)'/", $query, $matches)) {
-            return new ReceiptPaidAtColumnStatement(in_array($matches[1], $this->columns, true));
-        }
-        throw new RuntimeException('Unexpected synthetic PDO query: ' . $query);
+        throw new RuntimeException('Unexpected non-prepared query / schema inspection: ' . $query);
     }
 
     public function exec(string $statement): int|false {
         $this->operations[] = ['exec', $statement];
         $this->schemaChanges[] = $statement;
-        if ($this->failSchemaChanges) {
-            throw new PDOException('Simulated schema migration failure');
-        }
-        if (preg_match('/ADD COLUMN\s+([a-z_]+)/i', $statement, $matches)) {
-            $column = $matches[1];
-            $this->columns[] = $column;
-            if ($column === 'payment_status_paid_at') {
-                $this->receipt['payment_status_paid_at'] ??= null;
-            }
-        }
-        return 0;
+        throw new RuntimeException('Unexpected schema/DDL exec: ' . $statement);
     }
 
     public function prepare(string $query, array $options = []): PDOStatement|false {
         $this->operations[] = ['prepare', $query];
         $this->preparedSql[] = $query;
-        if (stripos($query, 'SELECT * FROM receipts') !== false
-            && !in_array('payment_status_paid_at', $this->columns, true)) {
-            throw new RuntimeException('Receipt SELECT attempted before payment_status_paid_at existed');
-        }
         return new ReceiptPaidAtStatement($this, $query);
+    }
+
+    public function lastInsertId(?string $name = null): string|false {
+        return (string) $this->lastId;
     }
 
     public function inTransaction(): bool { return false; }
 
     public function executeStatement(string $query, array $params): void {
         $this->executedSql[] = ['query' => $query, 'params' => $params];
-        if (!str_starts_with(strtoupper(ltrim($query)), 'UPDATE RECEIPTS SET')) return;
+        $upper = strtoupper(ltrim($query));
+        if (str_starts_with($upper, 'INSERT INTO RECEIPTS')) {
+            $this->lastId = 42;
+            $this->receipt = [
+                'id'                     => 42,
+                'uuid'                   => $params[':uuid'] ?? 'uuid-42',
+                'username'               => $params[':username'] ?? 'test-user',
+                'receipt_number'         => $params[':receipt_number'] ?? '42',
+                'receipt_date'           => $params[':receipt_date'] ?? null,
+                'client_id'              => $params[':client_id'] ?? null,
+                'client_type'            => $params[':client_type'] ?? null,
+                'client_name'            => $params[':client_name'] ?? null,
+                'payment_status'         => $params[':payment_status'] ?? null,
+                'payment_status_paid_at' => null,
+                'paid_at'                => $params[':paid_at'] ?? null,
+                'paid'                   => $params[':paid'] ?? 0,
+                'rows'                   => $params[':rows'] ?? '[]',
+                'deleted_at'             => null,
+            ];
+            return;
+        }
+        if (!str_starts_with($upper, 'UPDATE RECEIPTS SET')) return;
 
         if (array_key_exists(':payment_status', $params)) {
             $this->receipt['payment_status'] = $params[':payment_status'];
@@ -197,130 +189,88 @@ final class ReceiptPaidAtOwnerRepo extends VehicleOwnerRepository {
     public function getAllByUsername(string $username): array { return []; }
 }
 
-// Existing installations acquire only the new nullable column, without a backfill.
-$migrationDb = new ReceiptPaidAtPDO(paymentPaidAtReceipt('unpaid', null), ['payment_status']);
-new ReceiptRepository($migrationDb);
-paymentPaidAtAssert(
-    $migrationDb->schemaChanges === [
-        'ALTER TABLE receipts ADD COLUMN payment_status_paid_at DATETIME(3) DEFAULT NULL AFTER payment_status',
-    ],
-    'The non-destructive migration should add only the nullable payment transition timestamp'
-);
+// Canonical fresh-install schema must define both nullable columns; constructor performs zero DDL or SHOW COLUMNS.
 $ddl = file_get_contents(__DIR__ . '/../database_receipts.sql');
 paymentPaidAtAssert(
-    is_string($ddl) && preg_match('/payment_status_paid_at\s+DATETIME\(3\)\s+DEFAULT NULL/i', $ddl) === 1,
-    'Fresh-install schema must define payment_status_paid_at as nullable DATETIME(3)'
+    is_string($ddl)
+        && preg_match('/payment_status\s+VARCHAR\(20\)\s+DEFAULT NULL/i', $ddl) === 1
+        && preg_match('/payment_status_paid_at\s+DATETIME\(3\)\s+DEFAULT NULL/i', $ddl) === 1,
+    'Canonical schema must define nullable payment_status and payment_status_paid_at columns'
 );
-echo "PASS: schema migration and fresh-install DDL\n";
+$ctorDb = new ReceiptPaidAtPDO(paymentPaidAtReceipt('unpaid', null));
+new ReceiptRepository($ctorDb);
+paymentPaidAtAssert(
+    $ctorDb->operations === [] && $ctorDb->schemaChanges === [],
+    'ReceiptRepository constructor must not execute SHOW COLUMNS or ALTER TABLE'
+);
+echo "PASS: canonical schema definitions and zero-DDL constructor\n";
 
-// Schema observations must not leak from one PDO connection to another.
-$cacheWarmDb = new ReceiptPaidAtPDO(paymentPaidAtReceipt('unpaid', null));
-new ReceiptRepository($cacheWarmDb);
-$otherLegacyDb = new ReceiptPaidAtPDO(paymentPaidAtReceipt('unpaid', null), []);
-new ReceiptRepository($otherLegacyDb);
+// Direct GET lookup executes only SELECT with zero SHOW COLUMNS or ALTER TABLE.
+$getTimestamp = '2026-05-15 09:08:07.006';
+$directGetDb = new ReceiptPaidAtPDO(paymentPaidAtReceipt('paid', $getTimestamp));
+$directGetRecord = ReceiptRepository::findByIdReadOnly($directGetDb, 41);
 paymentPaidAtAssert(
-    $otherLegacyDb->schemaChanges === [
-        'ALTER TABLE receipts ADD COLUMN payment_status VARCHAR(20) DEFAULT NULL',
-        'ALTER TABLE receipts ADD COLUMN payment_status_paid_at DATETIME(3) DEFAULT NULL AFTER payment_status',
-    ],
-    'A schema check on one PDO must not suppress either migration on another PDO'
+    $directGetDb->preparedSql === ['SELECT * FROM receipts WHERE id = :id AND deleted_at IS NULL LIMIT 1']
+        && $directGetDb->schemaChanges === []
+        && ($directGetRecord['payment_status_paid_at'] ?? null) === $getTimestamp,
+    'Direct GET must run only SELECT without schema modifications'
 );
-echo "PASS: schema assurance is isolated per PDO\n";
+echo "PASS: direct GET runs normal SELECT without schema DDL\n";
 
-// The direct GET lookup must add a missing timestamp column before its SELECT.
-$legacyGetReceipt = paymentPaidAtReceipt('paid', null);
-unset($legacyGetReceipt['payment_status_paid_at']);
-$legacyGetDb = new ReceiptPaidAtPDO($legacyGetReceipt, ['payment_status']);
-$legacyGetRecord = ReceiptRepository::findByIdReadOnly($legacyGetDb, 41);
-$paidAtAlter = 'ALTER TABLE receipts ADD COLUMN payment_status_paid_at DATETIME(3) DEFAULT NULL AFTER payment_status';
-$paidAtAlterIndex = array_search(['exec', $paidAtAlter], $legacyGetDb->operations, true);
-$getSelectIndex = array_search(
-    ['prepare', 'SELECT * FROM receipts WHERE id = :id AND deleted_at IS NULL LIMIT 1'],
-    $legacyGetDb->operations,
-    true
-);
-paymentPaidAtAssert(
-    $legacyGetDb->schemaChanges === [$paidAtAlter]
-        && $paidAtAlterIndex !== false
-        && $getSelectIndex !== false
-        && $paidAtAlterIndex < $getSelectIndex,
-    'Direct GET must run the nullable-column migration before preparing its SELECT'
-);
-paymentPaidAtAssert(
-    is_array($legacyGetRecord)
-        && array_key_exists('payment_status_paid_at', $legacyGetRecord)
-        && $legacyGetRecord['payment_status_paid_at'] === null,
-    'Direct GET must return the new nullable timestamp field for a legacy receipt'
-);
-$legacyGetWrites = array_filter($legacyGetDb->executedSql, function ($entry) {
-    $sql = strtoupper(ltrim($entry['query']));
-    return str_starts_with($sql, 'INSERT')
-        || str_starts_with($sql, 'UPDATE')
-        || str_starts_with($sql, 'DELETE');
-});
-paymentPaidAtAssert(
-    $legacyGetWrites === [],
-    'Direct GET schema assurance must not write receipt or financial records'
-);
-echo "PASS: direct GET migrates a legacy schema before reading\n";
-
-// A failed migration must abort before preparing a receipt read or returning a record.
-$failedGetReceipt = paymentPaidAtReceipt('paid', null);
-unset($failedGetReceipt['payment_status_paid_at']);
-$failedGetDb = new ReceiptPaidAtPDO($failedGetReceipt, ['payment_status']);
-$failedGetDb->failSchemaChanges = true;
-$failedGetError = null;
-try {
-    ReceiptRepository::findByIdReadOnly($failedGetDb, 41);
-} catch (RuntimeException $e) {
-    $failedGetError = $e;
-}
-paymentPaidAtAssert($failedGetError instanceof RuntimeException, 'Direct GET must fail when the required schema migration fails');
-paymentPaidAtAssert(
-    $failedGetDb->preparedSql === [] && $failedGetDb->executedSql === []
-        && $failedGetDb->receipt === $failedGetReceipt,
-    'Migration failure must not issue a SELECT, mutate receipt data, or report a successful record'
-);
-echo "PASS: direct GET safely aborts after migration failure\n";
-
-// List and search must use the same schema guard and stop before their data queries on failure.
-$collectionReadRoutes = [
+// List, search, and stats routes must not reference removed schema guards or run runtime DDL.
+$routeChecks = [
     'list' => ['../api/entities/receipts/list.php', '$repo->findAll('],
     'search' => ['../api/entities/receipts/search.php', '$repo->search('],
+    'client-karta-counts' => ['../api/stats/client-karta-counts.php', '$db->prepare('],
 ];
-foreach ($collectionReadRoutes as $routeName => [$routePath, $readCall]) {
+foreach ($routeChecks as $routeName => [$routePath, $expectedCall]) {
     $routeSource = file_get_contents(__DIR__ . '/' . $routePath);
-    $guardPosition = is_string($routeSource)
-        ? strpos($routeSource, '$repo->requirePaymentStatusPaidAtColumn();')
-        : false;
-    $readPosition = is_string($routeSource) ? strpos($routeSource, $readCall) : false;
     paymentPaidAtAssert(
         is_string($routeSource)
-            && $guardPosition !== false
-            && $readPosition !== false
-            && $guardPosition < $readPosition
-            && str_contains($routeSource, 'catch (Throwable $e)')
-            && str_contains($routeSource, "jsonError('خطأ في الخادم', 500)"),
-        "$routeName endpoint must guard before reading and map schema failure to generic HTTP 500"
+            && str_contains($routeSource, $expectedCall)
+            && !str_contains($routeSource, 'requirePaymentStatusPaidAtColumn')
+            && !str_contains($routeSource, 'ensurePaymentStatusColumn')
+            && !str_contains($routeSource, 'ensurePaymentStatusPaidAtColumn')
+            && preg_match('/SHOW\s+COLUMNS|ALTER\s+TABLE/i', $routeSource) !== 1,
+        "$routeName endpoint must not use runtime schema assurance or DDL"
     );
-
-    $routeDb = new ReceiptPaidAtPDO(paymentPaidAtReceipt('unpaid', null), ['payment_status']);
-    $routeDb->failSchemaChanges = true;
-    $routeRepo = new ReceiptRepository($routeDb);
-    $routeError = null;
-    try {
-        $routeRepo->requirePaymentStatusPaidAtColumn();
-    } catch (RuntimeException $e) {
-        $routeError = $e;
+    if ($routeName === 'client-karta-counts') {
+        paymentPaidAtAssert(
+            !str_contains($routeSource, 'ReceiptRepository'),
+            'client-karta-counts must not instantiate ReceiptRepository solely for constructor DDL'
+        );
     }
-    paymentPaidAtAssert(
-        $routeError instanceof RuntimeException
-            && $routeDb->preparedSql === []
-            && $routeDb->executedSql === [],
-        "$routeName must abort without preparing or executing its receipt query after schema failure"
-    );
-    echo "PASS: $routeName rejects a failed payment timestamp schema assurance\n";
+    echo "PASS: $routeName has no runtime schema DDL guards\n";
 }
+
+// insertReceipt must always use the canonical INSERT including payment_status = 'unpaid'.
+$insertDb = new ReceiptPaidAtPDO(paymentPaidAtReceipt('unpaid', null));
+$insertRepo = new ReceiptRepository($insertDb);
+$created = $insertRepo->insertReceipt([
+    'uuid'           => 'uuid-insert-42',
+    'username'       => 'test-user',
+    'receipt_number' => '42',
+    'receipt_date'   => '2026-05-15',
+    'client_id'      => '7',
+    'client_type'    => 'owner',
+    'client_name'    => 'Test Owner',
+    'rows'           => [],
+    'created_by'     => 'test-user',
+]);
+$insertExecs = array_values(array_filter(
+    $insertDb->executedSql,
+    fn($entry) => str_starts_with(strtoupper(ltrim($entry['query'])), 'INSERT INTO RECEIPTS')
+));
+paymentPaidAtAssert(
+    count($insertExecs) === 1
+        && str_contains($insertExecs[0]['query'], 'payment_status')
+        && str_contains($insertExecs[0]['query'], ':payment_status')
+        && ($insertExecs[0]['params'][':payment_status'] ?? null) === 'unpaid'
+        && ($created['payment_status'] ?? null) === 'unpaid'
+        && $insertDb->schemaChanges === [],
+    'insertReceipt must always include and persist payment_status without schema DDL'
+);
+echo "PASS: insertReceipt persists canonical payment_status without DDL\n";
 
 // The existing SELECT * receipt lookup and normalization must retain the new column.
 $readTimestamp = '2026-05-15 09:08:07.006';
@@ -405,6 +355,10 @@ foreach (['paid', 'unpaid'] as $rowStatus) {
     $rowResult = $rowRepo->updateRowDisbursementStatus(41, 'stable-row-1', $rowStatus, 'test-user');
     paymentPaidAtAssert(($rowResult['code'] ?? null) === ReceiptRepository::RESULT_OK, 'Row-level status update should succeed');
     paymentPaidAtAssert(
+        $rowDb->receipt['payment_status'] === 'paid',
+        'Row-level status changes must preserve receipt-level payment_status'
+    );
+    paymentPaidAtAssert(
         $rowDb->receipt['payment_status_paid_at'] === $rowPaidAt,
         'Row-level status changes must preserve the receipt payment timestamp'
     );
@@ -413,4 +367,20 @@ foreach (['paid', 'unpaid'] as $rowStatus) {
         'Row-level disbursement status should still transition normally'
     );
 }
+$rowUpdates = array_values(array_filter(
+    $rowDb->executedSql,
+    fn($entry) => str_starts_with(strtoupper(ltrim($entry['query'])), 'UPDATE RECEIPTS SET')
+));
+paymentPaidAtAssert(
+    count($rowUpdates) === 2
+        && array_reduce(
+            $rowUpdates,
+            fn($ok, $entry) => $ok
+                && str_contains($entry['query'], 'payment_status = :payment_status')
+                && ($entry['params'][':payment_status'] ?? null) === 'paid',
+            true
+        )
+        && $rowDb->schemaChanges === [],
+    'Row-level updates must always execute the canonical UPDATE preserving payment_status without schema DDL'
+);
 echo "PASS: row-level disbursement status independence\n";

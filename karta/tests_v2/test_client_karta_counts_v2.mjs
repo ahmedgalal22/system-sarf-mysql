@@ -23,11 +23,8 @@ test('unpaid receipt counts honor status, deletion, user scope, and exact client
   assert.match(productionQuery, /CAST\(client_id\s+AS\s+BINARY\)/i);
   assert.doesNotMatch(productionQuery, /payout_status|(?:`rows`|\brows\b)/i);
   assert.match(endpoint, /\$stmt->execute\(\[':u'\s*=>\s*\$authUser\['username'\]\]\)/);
-  assert.match(endpoint, /require_once __DIR__ \. '\/\.\.\/\.\.\/repositories\/ReceiptRepository\.php'/);
-  const schemaGuardPosition = endpoint.indexOf('new ReceiptRepository($db)');
-  const countQueryPosition = endpoint.indexOf('$stmt = $db->prepare(');
-  assert.ok(schemaGuardPosition >= 0 && countQueryPosition > schemaGuardPosition,
-    'legacy schemas must be assured before the endpoint queries payment_status');
+  assert.doesNotMatch(endpoint, /ReceiptRepository/);
+  assert.doesNotMatch(endpoint, /SHOW\s+COLUMNS|ALTER\s+TABLE/i);
 
   const db = new DatabaseSync(':memory:');
   try {
