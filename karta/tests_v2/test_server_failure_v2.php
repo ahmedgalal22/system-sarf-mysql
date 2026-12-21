@@ -46,9 +46,10 @@ function run_server_failure_tests(): void {
 
     // ── Update non-existent receipt ───────────────────────────────────────
     $noExist = authRequest('PUT', '/entities/receipts/update.php', [
-        'id' => 999999999, 'client_name' => 'Ghost',
+        'id' => 999999999, 'notes' => 'Ghost',
     ], $cookie);
     assert_true(!($noExist['success'] ?? true), 'Update non-existent receipt fails');
+    assert_http(404, $noExist['status'], 'Update non-existent receipt returns 404');
 
     // ── Delete non-existent receipt ───────────────────────────────────────
     $noExistDel = authRequest('DELETE', '/entities/receipts/delete.php', [

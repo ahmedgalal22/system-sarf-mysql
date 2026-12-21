@@ -2,62 +2,91 @@
 /**
  * PUT /api/entities/receipts/update.php
  *
- * ╔══════════════════════════════════════════════════════════════╗
- * ║  PRODUCTION LOCKED — Phase 4.8                              ║
- * ╚══════════════════════════════════════════════════════════════╝
+ * Notes-only receipt update endpoint.
+ * Production caller: karta/allReceipts.js (_saveReceiptNote) via DBProvider.update().
+ * Full financial receipt edits must use POST /api/financial/receipt-update.php.
+ *
+ * Allowed JSON body keys:
+ *   - id         (required, positive integer or canonical positive integer string)
+ *   - notes      (required, string or null; trimmed; empty/whitespace -> null; <= 65535 bytes)
+ *   - updated_at (optional, nullable; exact string passed for optimistic locking)
  *
  * TRANSACTION MODEL:
  *   BEGIN
- *     SELECT FOR UPDATE — exclusive row lock
- *     Check: NOT_FOUND → CONFLICT
- *     UPDATE with NOW(3) timestamp
+ *     SELECT ... FOR UPDATE inside ReceiptRepository::updateReceipt()
+ *     UPDATE receipts (`notes`, updated_by, updated_at = NOW(3))
+ *     bumpVersion($db, 'receipts')
  *   COMMIT
  *
- * No external calls inside transaction. No schema operations.
+ * No financial reconciliation, treasury, ledger, office deduction, or hamola sync.
  */
 
 require_once __DIR__ . '/../../../core/bootstrap.php';
-require_once __DIR__ . '/../../../core/validator.php';
 require_once __DIR__ . '/../../../core/errorMapper.php';
 require_once __DIR__ . '/../../../api/middleware/auth.php';
 require_once __DIR__ . '/../../../repositories/ReceiptRepository.php';
-require_once __DIR__ . '/../../../repositories/TreasuryRepository2.php';
-require_once __DIR__ . '/../../../repositories/OfficeRepository.php';
-require_once __DIR__ . '/../../../repositories/VehicleOwnerRepository.php';
-require_once __DIR__ . '/../../../repositories/HamolaRepository.php';
-require_once __DIR__ . '/../../../repositories/VehicleLedgerRepository.php';
 require_once __DIR__ . '/../../../core/versionTracker.php';
 
 if (!isMethod('PUT')) jsonMethodNotAllowed('PUT');
 
 $body = requireJsonBody();
 
-$id = validatePositiveInt($body['id'] ?? 0, 'معرف النموذج');
+$allowedKeys = ['id', 'notes', 'updated_at'];
+foreach (array_keys($body) as $key) {
+    if (!in_array($key, $allowedKeys, true)) {
+        jsonError('حقل غير مدعوم في الطلب؛ هذا المسار مخصص لتحديث الملاحظات فقط', 400);
+    }
+}
+
+$parseStrictPositiveInt = static function ($value): ?int {
+    if (is_int($value)) {
+        return $value > 0 ? $value : null;
+    }
+    if (is_string($value) && preg_match('/^[1-9]\d*$/', $value) === 1) {
+        $parsed = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        return $parsed === false ? null : $parsed;
+    }
+    return null;
+};
+
+$id = $parseStrictPositiveInt($body['id'] ?? null);
+if ($id === null) {
+    jsonError('معرف النموذج يجب أن يكون رقمًا صحيحًا موجبًا', 400);
+}
+
+if (!array_key_exists('notes', $body)) {
+    jsonError('حقل الملاحظة مطلوب', 400);
+}
+$rawNotes = $body['notes'];
+if ($rawNotes !== null && !is_string($rawNotes)) {
+    jsonError('الملاحظة يجب أن تكون نصًا أو فارغة', 400);
+}
+if ($rawNotes === null) {
+    $notes = null;
+} else {
+    $trimmedNotes = trim($rawNotes);
+    if (strlen($trimmedNotes) > 65535) {
+        jsonError('الملاحظة يجب ألا تتجاوز 65535 بايت', 400);
+    }
+    $notes = $trimmedNotes === '' ? null : $trimmedNotes;
+}
+
+$expectedUpdatedAt = null;
+if (array_key_exists('updated_at', $body) && $body['updated_at'] !== null) {
+    if (!is_string($body['updated_at']) || trim($body['updated_at']) === '') {
+        jsonError('قيمة updated_at غير صالحة', 400);
+    }
+    $expectedUpdatedAt = $body['updated_at'];
+}
 
 try {
     $db = getDB();
     $repo = new ReceiptRepository($db);
-    $treasuryRepo = new TreasuryRepo($db);
-    $officeRepo = new OfficeRepository($db);
-    $ownerRepo = new VehicleOwnerRepository($db);
-    $hamolaRepo = new HamolaRepository($db);
-    $ledgerRepo = new VehicleLedgerRepository($db);
 
     $db->beginTransaction();
 
     try {
-        $patch = [];
-        $allowed = [
-            'receipt_date', 'client_id', 'client_type', 'client_name',
-            'payment_status', 'paid_at', 'account_type',
-            'total', 'net_due', 'net_total', 'paid', 'previous_balance', 'general_add',
-            'rows', 'notes', 'shipping_number',
-        ];
-        foreach ($allowed as $field) {
-            if (array_key_exists($field, $body)) $patch[$field] = $body[$field];
-        }
-
-        $result = $repo->updateReceipt($id, $patch, $authUser['username'], $body['updated_at'] ?? null);
+        $result = $repo->updateReceipt($id, ['notes' => $notes], $authUser['username'], $expectedUpdatedAt);
 
         if ($result['code'] !== ReceiptRepository::RESULT_OK) {
             $db->rollBack();
@@ -67,63 +96,18 @@ try {
             return;
         }
 
-        $existing = $result['previous'] ?? $result['data'];
         $updated = $result['data'];
-
-        $reconcileRes = $repo->reconcileStatusMovementsOnReceiptUpdate(
-            $existing,
-            $updated,
-            $authUser['username'],
-            $treasuryRepo,
-            $ledgerRepo,
-            $officeRepo,
-            $ownerRepo
-        );
-        if ($reconcileRes['code'] !== ReceiptRepository::RESULT_OK) {
-            $db->rollBack();
-            if ($reconcileRes['code'] === ReceiptRepository::RESULT_INCONSISTENT_LEDGER) {
-                jsonError($reconcileRes['message'] ?? 'تعارض في القيود المالية للإيصال', 409);
-            }
-            jsonError($reconcileRes['message'] ?? 'فشل تحديث القيود المالية للإيصال', 400);
-        }
-
-        $effectiveRows = is_array($updated['rows'] ?? null)
-            ? $updated['rows']
-            : (is_string($updated['rows'] ?? null) ? (json_decode($updated['rows'], true) ?: []) : []);
-        $ledgerRepo->syncOfficeDeductionsForReceipt(
-            $authUser['username'],
-            strval($id),
-            strval($updated['receipt_number'] ?? $id),
-            $updated['receipt_date'] ?? null,
-            $effectiveRows,
-            $officeRepo,
-            $updated['client_name'] ?? ($body['client_name'] ?? null),
-            isset($updated['client_id']) ? strval($updated['client_id']) : (isset($body['client_id']) ? strval($body['client_id']) : null),
-            $existing['client_name'] ?? null
-        );
-        $syncedHamola = $hamolaRepo->syncFromReceiptRows(
-            $authUser['username'],
-            $effectiveRows,
-            $officeRepo
-        );
-
-        $bumps = ['receipts', 'vehicle_ledger', 'treasury', 'offices', 'vehicle_owners'];
-        if (!empty($syncedHamola)) {
-            $bumps[] = 'hamola_details';
-        }
-        bumpVersions($db, $bumps);
+        bumpVersion($db, 'receipts');
         $db->commit();
         decodeRowsField($updated);
         mapResult('OK', $updated, 'تم تحديث النموذج بنجاح');
 
-    } catch (Exception $e) {
+    } catch (Throwable $e) {
         if ($db->inTransaction()) $db->rollBack();
         throw $e;
     }
 
-} catch (InvalidArgumentException $e) {
-    jsonError($e->getMessage(), 400);
-} catch (PDOException $e) {
+} catch (Throwable $e) {
     error_log('[RECEIPT UPDATE] ' . $e->getMessage());
     $debugMsg = 'خطأ في الخادم';
     $appCfg = require __DIR__ . '/../../../config/app.php';

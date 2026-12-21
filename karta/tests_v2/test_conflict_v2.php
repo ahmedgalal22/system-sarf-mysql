@@ -31,7 +31,7 @@ function run_conflict_tests(): void {
 
     // Update #1 — valid updated_at — should succeed
     $update1 = authRequest('PUT', '/entities/receipts/update.php', [
-        'id' => $id, 'updated_at' => $updatedAt, 'client_name' => 'Updated Once',
+        'id' => $id, 'updated_at' => $updatedAt, 'notes' => 'Updated Once',
     ], $cookie);
     assert_true($update1['success'] ?? false, 'First update succeeds with correct updated_at');
 
@@ -40,23 +40,23 @@ function run_conflict_tests(): void {
 
     // Update #2 — stale updated_at (use the OLD one) — should return 409
     $update2 = authRequest('PUT', '/entities/receipts/update.php', [
-        'id' => $id, 'updated_at' => $updatedAt, 'client_name' => 'Stale Update',
+        'id' => $id, 'updated_at' => $updatedAt, 'notes' => 'Stale Update',
     ], $cookie);
 
     assert_http(409, $update2['status'], 'Stale update returns 409 Conflict');
     assert_true(isset($update2['latest']), '409 response includes latest record');
 
     if (isset($update2['latest'])) {
-        assert_equals('Updated Once', $update2['latest']['client_name'] ?? '',
+        assert_equals('Updated Once', $update2['latest']['notes'] ?? '',
             'Latest record reflects the successful update');
     }
 
     // Verify DB state — should show first update's value
     $db = getTestDB();
-    $stmt = $db->prepare("SELECT client_name FROM receipts WHERE id = ?");
+    $stmt = $db->prepare("SELECT notes FROM receipts WHERE id = ?");
     $stmt->execute([$id]);
-    $dbName = $stmt->fetch()['client_name'] ?? '';
-    assert_equals('Updated Once', $dbName, 'DB reflects first update, not stale update');
+    $dbNotes = $stmt->fetch()['notes'] ?? '';
+    assert_equals('Updated Once', $dbNotes, 'DB reflects first update, not stale update');
 
     // Cleanup
     $db->prepare("DELETE FROM receipts WHERE uuid = ?")->execute([$uuid]);
