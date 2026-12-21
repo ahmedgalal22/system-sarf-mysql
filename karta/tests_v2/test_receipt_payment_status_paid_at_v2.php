@@ -349,10 +349,15 @@ $transitionCases = [
 $treasury = new ReceiptPaidAtTreasuryRepo();
 $ledger = new ReceiptPaidAtLedgerRepo();
 $owner = new ReceiptPaidAtOwnerRepo();
+$paymentCairoTz = new DateTimeZone('Africa/Cairo');
 foreach ($transitionCases as [$label, $previousStatus, $previousPaidAt, $targetStatus, $changed]) {
     $db = new ReceiptPaidAtPDO(paymentPaidAtReceipt($previousStatus, $previousPaidAt));
     $repo = new ReceiptRepository($db);
-    $before = new DateTimeImmutable('now', new DateTimeZone('Africa/Cairo'));
+    $before = DateTimeImmutable::createFromFormat(
+        '!Y-m-d H:i:s.v',
+        (new DateTimeImmutable('now', $paymentCairoTz))->format('Y-m-d H:i:s.v'),
+        $paymentCairoTz
+    );
     $db->beginTransaction();
     try {
         $result = $repo->transitionReceiptPaymentStatus(41, $targetStatus, 'test-user', $treasury, $ledger, $owner);
@@ -367,7 +372,11 @@ foreach ($transitionCases as [$label, $previousStatus, $previousPaidAt, $targetS
         }
         throw $e;
     }
-    $after = new DateTimeImmutable('now', new DateTimeZone('Africa/Cairo'));
+    $after = DateTimeImmutable::createFromFormat(
+        '!Y-m-d H:i:s.v',
+        (new DateTimeImmutable('now', $paymentCairoTz))->format('Y-m-d H:i:s.v'),
+        $paymentCairoTz
+    );
 
     paymentPaidAtAssert(!$db->inTransaction(), "$label must close the transaction after handling the result");
     paymentPaidAtAssert($db->transactionEvents === ['begin', 'commit'], "$label should begin and commit transaction");
@@ -382,10 +391,20 @@ foreach ($transitionCases as [$label, $previousStatus, $previousPaidAt, $targetS
     if ($label === 'unpaid to paid') {
         $rawPaidAt = $db->receipt['payment_status_paid_at'] ?? null;
         $paidAt = is_string($rawPaidAt)
-            ? DateTimeImmutable::createFromFormat('!Y-m-d H:i:s.v', $rawPaidAt, new DateTimeZone('Africa/Cairo'))
+            ? DateTimeImmutable::createFromFormat('!Y-m-d H:i:s.v', $rawPaidAt, $paymentCairoTz)
             : false;
-        paymentPaidAtAssert($paidAt instanceof DateTimeImmutable, 'A real transition to paid should store millisecond precision');
-        paymentPaidAtAssert($paidAt >= $before && $paidAt <= $after, 'The paid timestamp should be the current Cairo time');
+        paymentPaidAtAssert(
+            $paidAt instanceof DateTimeImmutable
+                && is_string($rawPaidAt)
+                && preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/', $rawPaidAt) === 1
+                && $paidAt->format('Y-m-d H:i:s.v') === $rawPaidAt
+                && $paidAt->getTimezone()->getName() === 'Africa/Cairo',
+            'A real transition to paid should store millisecond precision'
+        );
+        paymentPaidAtAssert(
+            $before instanceof DateTimeImmutable && $after instanceof DateTimeImmutable && $paidAt >= $before && $paidAt <= $after,
+            'The paid timestamp should be the current Cairo time'
+        );
     } elseif ($targetStatus === 'unpaid' && $changed) {
         paymentPaidAtAssert($db->receipt['payment_status_paid_at'] === null, 'A real transition to unpaid should clear the timestamp');
     } else {
