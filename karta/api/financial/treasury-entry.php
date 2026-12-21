@@ -222,6 +222,263 @@ if ($submittedEffect === 'owner_deduction' || $submittedRefType === 'owner_deduc
     }
 }
 
+$parseStrictPositiveInt = static function ($value): ?int {
+    if (is_int($value)) {
+        return $value > 0 ? $value : null;
+    }
+    if (is_string($value) && preg_match('/^[1-9]\d*$/', $value) === 1) {
+        $parsed = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        return $parsed === false ? null : $parsed;
+    }
+    return null;
+};
+
+$isValidIsoDate = static function ($value): bool {
+    if (!is_string($value)) return false;
+    $trimmed = trim($value);
+    if ($trimmed === '' || preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $trimmed, $dm) !== 1) {
+        return false;
+    }
+    return checkdate(intval($dm[2]), intval($dm[3]), intval($dm[1]));
+};
+
+$allowedOps = [
+    'capital_deposit'    => ['types' => ['deposit'],             'ref_type' => 'capital',            'allows_ledger' => false],
+    'salfa'              => ['types' => ['withdraw'],            'ref_type' => 'salfa',              'allows_ledger' => true],
+    'expense'            => ['types' => ['withdraw'],            'ref_type' => 'expense',            'allows_ledger' => false],
+    'salary'             => ['types' => ['withdraw'],            'ref_type' => 'salary',             'allows_ledger' => false],
+    'receipt_adjustment' => ['types' => ['deposit', 'withdraw'], 'ref_type' => 'receipt_adjustment', 'allows_ledger' => true],
+];
+
+if (!is_string($submittedEffect) || !array_key_exists($submittedEffect, $allowedOps)) {
+    jsonError('نوع العملية المالية غير صالح', 400);
+}
+$opRule = $allowedOps[$submittedEffect];
+
+$entryType = $body['type'] ?? null;
+if (!is_string($entryType) || !in_array($entryType, $opRule['types'], true)) {
+    jsonError('اتجاه الحركة غير متسق مع نوع العملية', 400);
+}
+
+if (!is_string($submittedRefType) || $submittedRefType !== $opRule['ref_type']) {
+    jsonError('نوع المرجع غير متسق مع نوع العملية', 400);
+}
+
+if (($body['account_type'] ?? null) !== 'cash') {
+    jsonError('نوع الحساب يجب أن يكون الخزنة النقدية', 400);
+}
+
+$amountCents = $parseStrictPositiveInt($body['amount'] ?? null);
+if ($amountCents === null) {
+    jsonError('المبلغ يجب أن يكون عددًا صحيحًا أكبر من صفر بالقروش', 400);
+}
+
+$rawDate = $body['date'] ?? null;
+if (!$isValidIsoDate($rawDate)) {
+    jsonError('التاريخ غير صالح أو مطلوب', 400);
+}
+$date = trim($rawDate);
+
+$rawRefId = $body['reference_id'] ?? null;
+if (!is_string($rawRefId)) {
+    jsonError('معرف المرجع مطلوب', 400);
+}
+$refId = trim($rawRefId);
+if ($refId === '' || mb_strlen($refId, 'UTF-8') > 50) {
+    jsonError('معرف المرجع مطلوب ويجب ألا يتجاوز 50 حرفًا', 400);
+}
+
+if (array_key_exists('is_reversed', $body) && !in_array($body['is_reversed'], [null, false, 0, '0'], true)) {
+    jsonError('لا يمكن إنشاء حركة خزنة بحالة معكوسة', 400);
+}
+
+$appliedAt = null;
+if (array_key_exists('applied_at', $body) && $body['applied_at'] !== null) {
+    if (!is_string($body['applied_at'])) {
+        jsonError('وقت التنفيذ غير صالح', 400);
+    }
+    $trimmedAppliedAt = trim($body['applied_at']);
+    if ($trimmedAppliedAt !== '') {
+        $appliedAt = $trimmedAppliedAt;
+    }
+}
+
+$description = null;
+if (array_key_exists('description', $body) && $body['description'] !== null) {
+    if (!is_string($body['description'])) {
+        jsonError('الوصف غير صالح', 400);
+    }
+    $description = $body['description'];
+}
+
+$note = null;
+if (array_key_exists('note', $body) && $body['note'] !== null) {
+    if (!is_string($body['note'])) {
+        jsonError('الملاحظة غير صالحة', 400);
+    }
+    $note = $body['note'];
+}
+
+$receiptNumber = null;
+if (array_key_exists('receipt_number', $body) && $body['receipt_number'] !== null) {
+    if (!is_string($body['receipt_number']) && !is_int($body['receipt_number'])) {
+        jsonError('رقم الإيصال غير صالح', 400);
+    }
+    $receiptNumber = strval($body['receipt_number']);
+}
+
+$rawClientName = null;
+if (array_key_exists('client_name', $body) && $body['client_name'] !== null) {
+    if (!is_string($body['client_name'])) {
+        jsonError('اسم الشخص غير صالح', 400);
+    }
+    $rawClientName = trim($body['client_name']);
+}
+
+$hasLedgerOp = array_key_exists('ledger_op', $body) && $body['ledger_op'] !== null;
+$ownerId = null;
+$finalClientId = null;
+$finalClientType = null;
+$finalClientName = $rawClientName;
+$ledgerPayload = null;
+
+if (!$opRule['allows_ledger']) {
+    if ($hasLedgerOp) {
+        jsonError('لا يمكن إنشاء قيد دفتر لهذه العملية', 400);
+    }
+} else {
+    $rawClientId = $body['client_id'] ?? null;
+    if ($rawClientId === '') $rawClientId = null;
+    $rawClientType = $body['client_type'] ?? null;
+    if ($rawClientType === '') $rawClientType = null;
+
+    if ($rawClientId === null) {
+        if ($rawClientType !== null) {
+            jsonError('لا يمكن تحديد نوع العميل بدون معرف المالك', 400);
+        }
+        if ($hasLedgerOp) {
+            jsonError('لا يمكن إنشاء قيد دفتر بدون مالك مسجل ومعتمد', 400);
+        }
+    } else {
+        $ownerId = $parseStrictPositiveInt($rawClientId);
+        if ($ownerId === null) {
+            jsonError('معرف المالك غير صالح', 400);
+        }
+        if ($rawClientType !== 'owner') {
+            jsonError('نوع العميل يجب أن يكون مالكًا', 400);
+        }
+        if (!$hasLedgerOp) {
+            jsonError('قيد الدفتر مطلوب عند ربط العملية بمالك مسجل', 400);
+        }
+        if (!is_array($body['ledger_op'])) {
+            jsonError('بيانات قيد الدفتر غير صالحة', 400);
+        }
+
+        $lo = $body['ledger_op'];
+        $allowedLedgerKeys = [
+            'username', 'client_id', 'client_type', 'client_name',
+            'vehicle_id', 'vehicle_plate', 'vehicle_owner_id', 'vehicle_owner_name',
+            'type', 'effect', 'amount', 'reference_type', 'reference_id',
+            'date', 'applied_at', 'is_reversed', 'note',
+        ];
+        foreach (array_keys($lo) as $loKey) {
+            if (!is_string($loKey) || !in_array($loKey, $allowedLedgerKeys, true)) {
+                jsonError('حقل غير مسموح في بيانات قيد الدفتر', 400);
+            }
+        }
+        foreach (['vehicle_id', 'vehicle_plate', 'vehicle_owner_id', 'vehicle_owner_name'] as $vehicleKey) {
+            if (array_key_exists($vehicleKey, $lo) && $lo[$vehicleKey] !== null) {
+                jsonError('لا يمكن ربط قيد الدفتر بمركبة أو مالك مركبة من شاشة الخزنة', 400);
+            }
+        }
+        if (array_key_exists('username', $lo) && $lo['username'] !== null && (!is_string($lo['username']) || $lo['username'] !== $username)) {
+            jsonError('تعارض في اسم المستخدم بين الخزنة والدفتر', 400);
+        }
+        if ($parseStrictPositiveInt($lo['client_id'] ?? null) !== $ownerId) {
+            jsonError('تعارض في معرف المالك بين الخزنة والدفتر', 400);
+        }
+        if (($lo['client_type'] ?? null) !== 'owner') {
+            jsonError('تعارض في نوع العميل بين الخزنة والدفتر', 400);
+        }
+        if (($lo['type'] ?? null) !== $entryType) {
+            jsonError('تعارض في اتجاه الحركة بين الخزنة والدفتر', 400);
+        }
+        if ($parseStrictPositiveInt($lo['amount'] ?? null) !== $amountCents) {
+            jsonError('تعارض في المبلغ بين الخزنة والدفتر', 400);
+        }
+        if (($lo['reference_type'] ?? null) !== $submittedRefType) {
+            jsonError('تعارض في نوع المرجع بين الخزنة والدفتر', 400);
+        }
+        if (!is_string($lo['reference_id'] ?? null) || trim($lo['reference_id']) !== $refId) {
+            jsonError('تعارض في معرف المرجع بين الخزنة والدفتر', 400);
+        }
+
+        $ledgerEffect = null;
+        if ($submittedEffect === 'salfa') {
+            if (array_key_exists('effect', $lo) && $lo['effect'] !== null && $lo['effect'] !== 'salfa') {
+                jsonError('تعارض في نوع العملية بين الخزنة والدفتر', 400);
+            }
+            $ledgerEffect = array_key_exists('effect', $lo) && $lo['effect'] === 'salfa' ? 'salfa' : null;
+        } else {
+            // receipt_adjustment preserves explicit effect = 'receipt_adjustment'
+            if (!array_key_exists('effect', $lo) || $lo['effect'] !== 'receipt_adjustment') {
+                jsonError('تعارض في نوع العملية بين الخزنة والدفتر', 400);
+            }
+            $ledgerEffect = 'receipt_adjustment';
+        }
+
+        if (array_key_exists('date', $lo) && $lo['date'] !== null) {
+            if (!$isValidIsoDate($lo['date']) || trim($lo['date']) !== $date) {
+                jsonError('تعارض في التاريخ بين الخزنة والدفتر', 400);
+            }
+        }
+        if (array_key_exists('applied_at', $lo) && $lo['applied_at'] !== null) {
+            if (!is_string($lo['applied_at']) || $appliedAt === null || trim($lo['applied_at']) !== $appliedAt) {
+                jsonError('تعارض في وقت التنفيذ بين الخزنة والدفتر', 400);
+            }
+        }
+        if (array_key_exists('is_reversed', $lo) && !in_array($lo['is_reversed'], [null, false, 0, '0'], true)) {
+            jsonError('لا يمكن إنشاء قيد دفتر بحالة معكوسة', 400);
+        }
+
+        $ledgerNote = null;
+        if (array_key_exists('note', $lo) && $lo['note'] !== null) {
+            if (!is_string($lo['note'])) {
+                jsonError('ملاحظة قيد الدفتر غير صالحة', 400);
+            }
+            $ledgerNote = $lo['note'];
+        }
+
+        $ledgerClientName = null;
+        if (array_key_exists('client_name', $lo) && $lo['client_name'] !== null) {
+            if (!is_string($lo['client_name'])) {
+                jsonError('اسم المالك في قيد الدفتر غير صالح', 400);
+            }
+            $ledgerClientName = trim($lo['client_name']);
+        }
+
+        $ledgerPayload = [
+            'username'           => $username,
+            'vehicle_id'         => null,
+            'vehicle_plate'      => null,
+            'vehicle_owner_id'   => null,
+            'vehicle_owner_name' => null,
+            'client_id'          => strval($ownerId),
+            'client_type'        => 'owner',
+            'client_name'        => $ledgerClientName,
+            'type'               => $entryType,
+            'effect'             => $ledgerEffect,
+            'amount'             => $amountCents,
+            'reference_type'     => $submittedRefType,
+            'reference_id'       => $refId,
+            'date'               => $date,
+            'applied_at'         => $appliedAt,
+            'note'               => $ledgerNote,
+            'is_reversed'        => 0,
+        ];
+    }
+}
+
 try {
     $db = getDB();
     $treasuryRepo = new TreasuryRepo($db);
@@ -230,16 +487,51 @@ try {
 
     $db->beginTransaction();
     try {
-        // Create treasury entry
-        $body['username'] = $username;
-        $treasuryEntry = $treasuryRepo->create($body);
+        if ($ownerId !== null) {
+            $ownerStmt = $db->prepare(
+                'SELECT id, name FROM vehicle_owners WHERE id = :id AND username = :u AND deleted_at IS NULL LIMIT 1 FOR UPDATE'
+            );
+            $ownerStmt->execute([':id' => $ownerId, ':u' => $username]);
+            $ownerRow = $ownerStmt->fetch();
+            if (!$ownerRow) {
+                $db->rollBack();
+                jsonError('المالك غير موجود أو غير مسموح به', 400);
+            }
+            $finalClientId = strval($ownerRow['id']);
+            $finalClientType = 'owner';
+            if ($finalClientName === null || $finalClientName === '') {
+                $finalClientName = (string)($ownerRow['name'] ?? '');
+            }
+            if ($ledgerPayload !== null && ($ledgerPayload['client_name'] === null || $ledgerPayload['client_name'] === '')) {
+                $ledgerPayload['client_name'] = $finalClientName;
+            }
+        }
 
-        // Optional: create linked ledger entry
+        // Create treasury entry from validated authoritative fields
+        $treasuryPayload = [
+            'username'       => $username,
+            'type'           => $entryType,
+            'effect'         => $submittedEffect,
+            'account_type'   => 'cash',
+            'amount'         => $amountCents,
+            'reference_type' => $submittedRefType,
+            'reference_id'   => $refId,
+            'client_id'      => $finalClientId,
+            'client_type'    => $finalClientType,
+            'client_name'    => $finalClientName,
+            'receipt_number' => $receiptNumber,
+            'date'           => $date,
+            'applied_at'     => $appliedAt,
+            'description'    => $description,
+            'note'           => $note,
+            'is_reversed'    => 0,
+        ];
+        $treasuryEntry = $treasuryRepo->create($treasuryPayload);
+
+        // Optional: create linked ledger entry from validated authoritative fields
         $ledgerEntry = null;
-        if (!empty($body['ledger_op']) && is_array($body['ledger_op'])) {
-            $body['ledger_op']['username'] = $username;
-            $body['ledger_op']['reference_id'] = $body['ledger_op']['reference_id'] ?? $body['reference_id'] ?? null;
-            $ledgerEntry = $ledgerRepo->create($body['ledger_op']);
+        if ($ledgerPayload !== null) {
+            $ledgerEntry = $ledgerRepo->create($ledgerPayload);
         }
 
         // Advance allocation: if this is a salfa for a client,
@@ -247,8 +539,8 @@ try {
         // Store the target receipt ID on the treasury entry so that
         // edit/delete can reverse the EXACT same receipt later.
         $advanceReceipt = null;
-        $effect = $body['effect'] ?? '';
-        $clientId = $body['client_id'] ?? null;
+        $effect = $treasuryPayload['effect'];
+        $clientId = $treasuryPayload['client_id'];
         if ($effect === 'salfa' && $clientId) {
             $unpaid = $receiptRepo->findAll($username, [
                 'client_id' => $clientId,
@@ -258,7 +550,7 @@ try {
             if (!empty($unpaid)) {
                 $target = $unpaid[0];
                 $targetId = intval($target['id']);
-                $advanceAmount = intval($body['amount'] ?? 0);
+                $advanceAmount = $amountCents;
                 $currentPaid = intval($target['paid'] ?? 0);
                 $newPaid = max(0, $currentPaid - $advanceAmount);
                 $receiptRepo->updateReceipt($targetId, [
