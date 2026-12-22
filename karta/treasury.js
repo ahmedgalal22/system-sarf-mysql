@@ -737,6 +737,7 @@ let _refreshGen = 0;
 let _loadMoreGen = 0;          // Non-zero when a Load More request is active for that _refreshGen
 let _loadMoreConfirmGen = null;// _refreshGen owning the currently open Load More confirmation modal
 let _isPrintingTreasury = false;
+let _isClearingSearch = false;
 
 function _isLoadMoreActive() {
   return _loadMoreGen !== 0 && _loadMoreGen === _refreshGen;
@@ -826,6 +827,7 @@ function _renderShell() {
           aria-label="ابحث باسم العميل أو الوصف"
           value="">
         <button type="button" data-action="treasury-search-submit" class="btn btn-primary btn-sm" style="padding:10px 18px;border-radius:12px;font-weight:700;white-space:nowrap;">🔍 بحث</button>
+        <button type="button" data-action="treasury-search-clear" class="btn btn-secondary btn-sm" style="padding:10px 16px;border-radius:12px;font-weight:700;white-space:nowrap;">مسح البحث</button>
         <select id="treasuryTypeFilter" data-filter="treasury-type-filter" class="ent-search-input" style="flex:0 1 220px;min-width:180px;padding:10px 14px;border:1.5px solid #d1d5db;border-radius:12px;font-family:inherit;font-size:0.875rem;outline:none;background:#fff;"
           aria-label="تصفية حسب نوع الحركة">
           <option value="">كل الأنواع</option>
@@ -1701,6 +1703,33 @@ async function _submitGeneralSearch() {
   await _refreshPage({}, { ...STATE.applied, q: nextQ });
 }
 
+/**
+ * Clear only the general text search field and reload the first page,
+ * preserving tab, movement type (effect), and date range filters.
+ */
+async function _clearGeneralSearch(clearBtn = null) {
+  if (_isClearingSearch) return;
+
+  const searchEl = document.getElementById('treasurySearch');
+  const hasAppliedQuery = String(STATE.applied.q || '').trim() !== '';
+
+  if (searchEl && searchEl.value !== '') searchEl.value = '';
+  STATE.draftSearch = '';
+
+  if (!hasAppliedQuery) {
+    return;
+  }
+
+  _isClearingSearch = true;
+  if (clearBtn) clearBtn.disabled = true;
+  try {
+    await _refreshPage({}, { ...STATE.applied, q: '' });
+  } finally {
+    _isClearingSearch = false;
+    if (clearBtn) clearBtn.disabled = false;
+  }
+}
+
 function _openLoadMoreConfirm() {
   if (!STATE.hasLoaded || !STATE.hasMore || _isLoadMoreActive()) return;
   _loadMoreConfirmGen = _refreshGen;
@@ -1990,6 +2019,13 @@ function attachTreasuryListeners() {
     // Search button (explicit general text submission)
     if (e.target.closest('[data-action="treasury-search-submit"]')) {
       await _submitGeneralSearch();
+      return;
+    }
+
+    // Clear text search button (clears q only, preserves tab/effect/date range)
+    const searchClearBtn = e.target.closest('[data-action="treasury-search-clear"]');
+    if (searchClearBtn) {
+      await _clearGeneralSearch(searchClearBtn);
       return;
     }
 

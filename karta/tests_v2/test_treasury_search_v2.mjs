@@ -767,3 +767,173 @@ test('10. F2 — Failed tab, effect, or date refresh reverts controls and Load M
   assert.equal(lmReq.searchParams.get('from_date'), null, 'Load More must NOT send failed from_date');
   assert.equal(lmReq.searchParams.get('offset'), '1');
 });
+
+test('11. Clear text search button (مسح البحث) clears q only, preserves filters, skips no-op, handles empty input with applied q, and prevents duplicate requests', async () => {
+  resetState();
+
+  // Button renders immediately beside Search button with exact Arabic label
+  const html = treasuryPageEl.innerHTML;
+  const searchBtnIdx = html.indexOf('data-action="treasury-search-submit"');
+  const clearBtnIdx = html.indexOf('data-action="treasury-search-clear"');
+  const typeFilterIdx = html.indexOf('id="treasuryTypeFilter"');
+  assert.ok(searchBtnIdx !== -1 && clearBtnIdx > searchBtnIdx && clearBtnIdx < typeFilterIdx, 'Clear button must sit beside Search button before type filter');
+  assert.ok(html.includes('>مسح البحث</button>'), 'Clear button must show Arabic label مسح البحث');
+
+  // Establish clean baseline (tab=all, no q, no effect, no dates)
+  searchHandler = () => okSearch([makeEntry(1, { client_name: 'أساسي' })], { total: 1, offset: 0, has_more: false });
+  await emitInput('treasurySearch', '');
+  await emitClick('treasury-search-submit');
+  searchRequests.length = 0;
+
+  // No-op: input empty AND no applied q -> ZERO requests
+  await emitClick('treasury-search-clear');
+  assert.equal(searchRequests.length, 0, 'Clicking Clear with no draft and no applied q must send ZERO requests');
+
+  // Whitespace-only draft with no applied q -> clears input, ZERO requests
+  await emitInput('treasurySearch', '   ');
+  await emitClick('treasury-search-clear');
+  assert.equal(elementsById.get('treasurySearch').value, '');
+  assert.equal(searchRequests.length, 0, 'Clearing whitespace-only draft with no applied q must send ZERO requests');
+
+  // Unapplied non-empty draft with no applied q -> clears input & draft locally, ZERO requests, existing state untouched
+  const rowsBeforeDraftClear = elementsById.get('treasuryTableBody').innerHTML;
+  const summaryBeforeDraftClear = elementsById.get('treasurySummaryCards').innerHTML;
+  await emitInput('treasurySearch', 'مسودة غير مرسلة');
+  await emitClick('treasury-search-clear');
+  assert.equal(elementsById.get('treasurySearch').value, '', 'Clear must empty the unapplied draft input');
+  assert.equal(searchRequests.length, 0, 'Clearing an unapplied draft with no applied q must send ZERO requests');
+  assert.equal(elementsById.get('treasuryTableBody').innerHTML, rowsBeforeDraftClear, 'Displayed rows must stay unchanged');
+  assert.equal(elementsById.get('treasurySummaryCards').innerHTML, summaryBeforeDraftClear, 'Summary must stay unchanged');
+
+  // Unapplied draft with no applied q AND non-zero offset + active non-text filters -> preserves offset & filters without request
+  searchHandler = (url) => {
+    const off = Number(url.searchParams.get('offset') || 0);
+    return okSearch([makeEntry(off + 5, { client_name: 'مصفى' })], { total: 150, offset: off, has_more: off < 2, summary: makeSummary({ balance: 77000 }) });
+  };
+  await emitClick('treasury-tab', { dataset: { tab: 'payouts' } });
+  await emitChange('treasuryTypeFilter', 'salfa', 'treasury-type-filter');
+  elementsById.get('treasuryFrom').value = '2026-10-01';
+  elementsById.get('treasuryTo').value = '2026-10-31';
+  await emitClick('treasury-apply-filter');
+  await emitClick('treasury-load-more');
+  await emitClick('treasury-load-more-confirm', { inModal: true });
+  assert.equal(searchRequests.at(-1).searchParams.get('offset'), '1');
+  const beforeFilteredDraftClear = searchRequests.length;
+  const rowsBeforeFilteredDraftClear = elementsById.get('treasuryTableBody').innerHTML;
+  const summaryBeforeFilteredDraftClear = elementsById.get('treasurySummaryCards').innerHTML;
+  await emitInput('treasurySearch', 'مسودة لم ترسل');
+  await emitClick('treasury-search-clear');
+  assert.equal(elementsById.get('treasurySearch').value, '');
+  assert.equal(searchRequests.length, beforeFilteredDraftClear, 'Must not send HTTP request when only unapplied draft exists');
+  assert.equal(elementsById.get('treasuryTableBody').innerHTML, rowsBeforeFilteredDraftClear);
+  assert.equal(elementsById.get('treasurySummaryCards').innerHTML, summaryBeforeFilteredDraftClear);
+  // Confirm offset stayed at 2 (not reset to 0) and draft was cleared (subsequent submit sends no q)
+  await emitClick('treasury-load-more');
+  await emitClick('treasury-load-more-confirm', { inModal: true });
+  assert.equal(searchRequests.at(-1).searchParams.get('offset'), '2', 'Clearing unapplied draft must leave pagination offset untouched');
+  await emitClick('treasury-search-submit');
+  assert.equal(searchRequests.at(-1).searchParams.get('q'), null, 'STATE.draftSearch must be cleared so subsequent submit sends empty q');
+  assert.equal(searchRequests.at(-1).searchParams.get('tab'), 'payouts');
+  assert.equal(searchRequests.at(-1).searchParams.get('effect'), 'salfa');
+  assert.equal(searchRequests.at(-1).searchParams.get('from_date'), '2026-10-01');
+  assert.equal(searchRequests.at(-1).searchParams.get('to_date'), '2026-10-31');
+
+  // Apply tab=payouts, effect=salfa, date range, and text query "أحمد", then advance to non-zero offset
+  searchHandler = (url) => {
+    const q = url.searchParams.get('q') || '';
+    const off = Number(url.searchParams.get('offset') || 0);
+    if (q === 'أحمد') {
+      return okSearch(
+        [makeEntry(off === 0 ? 10 : 11, { client_name: 'أحمد' })],
+        { total: 150, offset: off, has_more: off === 0, summary: makeSummary({ balance: 50000 }) }
+      );
+    }
+    return okSearch(
+      [makeEntry(20, { client_name: 'بدون نص' })],
+      { total: 220, offset: 0, has_more: true, summary: makeSummary({ balance: 880000 }) }
+    );
+  };
+  await emitClick('treasury-tab', { dataset: { tab: 'payouts' } });
+  await emitChange('treasuryTypeFilter', 'salfa', 'treasury-type-filter');
+  elementsById.get('treasuryFrom').value = '2026-10-01';
+  elementsById.get('treasuryTo').value = '2026-10-31';
+  await emitClick('treasury-apply-filter');
+  await emitInput('treasurySearch', 'أحمد');
+  await emitClick('treasury-search-submit');
+  await emitClick('treasury-load-more');
+  await emitClick('treasury-load-more-confirm', { inModal: true });
+  assert.equal(searchRequests.at(-1).searchParams.get('offset'), '1');
+  assert.equal(searchRequests.at(-1).searchParams.get('q'), 'أحمد');
+
+  // Clear removes q, resets offset=0, preserves tab/effect/dates, updates rows/summary/pagination
+  const beforeClear = searchRequests.length;
+  await emitClick('treasury-search-clear');
+  assert.equal(searchRequests.length, beforeClear + 1);
+  const clearReq = searchRequests.at(-1);
+  assert.equal(elementsById.get('treasurySearch').value, '');
+  assert.equal(clearReq.searchParams.get('q'), null, 'Clear must remove q param');
+  assert.equal(clearReq.searchParams.get('offset'), '0', 'Clear must reset offset to 0');
+  assert.equal(clearReq.searchParams.get('limit'), '100', 'Clear must request first 100 rows');
+  assert.equal(clearReq.searchParams.get('tab'), 'payouts', 'Clear must preserve active tab');
+  assert.equal(clearReq.searchParams.get('effect'), 'salfa', 'Clear must preserve selected effect');
+  assert.equal(clearReq.searchParams.get('from_date'), '2026-10-01', 'Clear must preserve from_date');
+  assert.equal(clearReq.searchParams.get('to_date'), '2026-10-31', 'Clear must preserve to_date');
+  assert.ok(elementsById.get('treasuryTableBody').innerHTML.includes('بدون نص'));
+  assert.ok(elementsById.get('treasurySummaryCards').innerHTML.includes('8800.00'), 'Summary must update from cleared response');
+  assert.equal(elementsById.get('treasuryLoadMoreWrap').classList.contains('hidden'), false, 'Pagination must update from cleared response');
+
+  // Apply q="محمود" then manually empty input (without submitting) -> Clear MUST still remove applied q and refresh!
+  await emitInput('treasurySearch', 'محمود');
+  await emitClick('treasury-search-submit');
+  await emitInput('treasurySearch', '');
+  const beforeEmptyClear = searchRequests.length;
+  await emitClick('treasury-search-clear');
+  assert.equal(searchRequests.length, beforeEmptyClear + 1, 'Clear must refresh when input is empty but applied q is non-empty');
+  assert.equal(searchRequests.at(-1).searchParams.get('q'), null);
+  assert.equal(searchRequests.at(-1).searchParams.get('offset'), '0');
+  assert.equal(searchRequests.at(-1).searchParams.get('tab'), 'payouts');
+  assert.equal(searchRequests.at(-1).searchParams.get('effect'), 'salfa');
+
+  // Rapid repeated clicks while clear is in flight -> disable button and send ONLY 1 request
+  await emitInput('treasurySearch', 'مكرر');
+  await emitClick('treasury-search-submit');
+  const pendingClear = [];
+  searchHandler = () => new Promise((resolve) => pendingClear.push(resolve));
+  const beforeDup = searchRequests.length;
+  const clearBtn = { dataset: { action: 'treasury-search-clear' }, disabled: false, textContent: 'مسح البحث' };
+  const fireClear = () => {
+    for (const fn of docListeners.click) {
+      fn({
+        target: {
+          closest(sel) {
+            if (sel === '#treasuryPage') return treasuryPageEl;
+            if (sel === '[data-action="treasury-search-clear"]') return clearBtn;
+            return null;
+          },
+        },
+      });
+    }
+  };
+  fireClear();
+  assert.equal(clearBtn.disabled, true, 'Clear button must disable while clearing');
+  fireClear(); // duplicate click while in flight
+  assert.equal(searchRequests.length, beforeDup + 1, 'Repeated clicks must send only 1 concurrent clear request');
+  pendingClear[0](okSearch([makeEntry(30, { client_name: 'تم المسح' })], { total: 1, offset: 0, has_more: false }));
+  await drain();
+  await drain();
+  assert.equal(clearBtn.disabled, false, 'Clear button must re-enable after completion');
+  assert.ok(elementsById.get('treasuryTableBody').innerHTML.includes('تم المسح'));
+
+  // Failed clear keeps previous applied q intact and allows retry
+  await emitInput('treasurySearch', 'باق');
+  searchHandler = () => okSearch([makeEntry(40, { client_name: 'باق' })], { total: 200, offset: 0, has_more: true });
+  await emitClick('treasury-search-submit');
+  searchHandler = () => jsonResp({ success: false, message: 'فشل مؤقت' }, 500);
+  await emitClick('treasury-search-clear');
+  assert.ok(elementsById.get('treasuryTableBody').innerHTML.includes('باق'));
+  assert.equal(elementsById.get('treasurySearch').value, '');
+  searchHandler = (url) => okSearch([makeEntry(41)], { total: 200, offset: Number(url.searchParams.get('offset') || 0), has_more: false });
+  await emitClick('treasury-load-more');
+  await emitClick('treasury-load-more-confirm', { inModal: true });
+  assert.equal(searchRequests.at(-1).searchParams.get('q'), 'باق', 'After failed clear, Load More must stay on applied q');
+});
