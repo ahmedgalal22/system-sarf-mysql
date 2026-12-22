@@ -95,22 +95,33 @@ if (isset($argv[1]) && $argv[1] === '--worker') {
             return preg_match($regex, $haystack) === 1;
         }
 
+        private function extractWhereClause(string $sql): string {
+            // Isolate only the FROM treasury WHERE ... clause so SELECT aggregates
+            // (e.g., total_expense's effect IN ('expense', 'salary')) and ORDER BY/LIMIT
+            // cannot be mistaken for active WHERE filters.
+            if (!preg_match('/\bFROM\s+treasury\s+WHERE\s+(.*?)(?=\s+ORDER\s+BY\b|\s+LIMIT\b|\s*\z)/is', $sql, $matches)) {
+                throw new RuntimeException('Unable to extract WHERE clause from query');
+            }
+            return $matches[1];
+        }
+
         public function runQuery(string $sql, array $bound): array {
             $this->executedSql[] = $sql;
             $this->executedBinds[] = $bound;
 
+            $whereSql = $this->extractWhereClause($sql);
             $u = $bound[':u'][0] ?? '';
             $mandoub = ['bolsa_deduction', 'mandoub_cash_out', 'mandoub_cash_in', 'custody_deposit', 'custody_return'];
 
-            $filtered = array_values(array_filter($this->rows, function ($r) use ($sql, $bound, $u, $mandoub) {
+            $filtered = array_values(array_filter($this->rows, function ($r) use ($whereSql, $bound, $u, $mandoub) {
                 if (($r['username'] ?? '') !== $u) return false;
                 if (($r['deleted_at'] ?? null) !== null) return false;
                 if ((int)($r['is_reversed'] ?? 0) !== 0) return false;
 
                 $eff = $r['effect'] ?? null;
-                if (str_contains($sql, "effect IN ('receipt_payout', 'salfa')")) {
+                if (str_contains($whereSql, "effect IN ('receipt_payout', 'salfa')")) {
                     if (!in_array($eff, ['receipt_payout', 'salfa'], true)) return false;
-                } elseif (str_contains($sql, "effect IN ('expense', 'salary')")) {
+                } elseif (str_contains($whereSql, "effect IN ('expense', 'salary')")) {
                     if (!in_array($eff, ['expense', 'salary'], true)) return false;
                 } else {
                     if (in_array($eff ?? '', $mandoub, true)) return false;
@@ -122,7 +133,7 @@ if (isset($argv[1]) && $argv[1] === '--worker') {
                 }
                 if (isset($bound[':to_date'])) {
                     $d = $r['date'] ?? null;
-                    $allowsNull = str_contains($sql, '(`date` IS NULL OR `date` <= :to_date)');
+                    $allowsNull = str_contains($whereSql, '(`date` IS NULL OR `date` <= :to_date)');
                     if ($d === null) {
                         if (!$allowsNull) return false;
                     } elseif ($d > $bound[':to_date'][0]) {
@@ -303,6 +314,29 @@ $r = runSearchWorker(['auth_user' => ['username' => 'u1'], 'query' => ['tab' => 
 tsAssert(array_column($r['body']['data'], 'id') === [4, 3], 'Payouts tab returns receipt_payout & salfa DESC');
 $r = runSearchWorker(['auth_user' => ['username' => 'u1'], 'query' => ['tab' => 'expenses'], 'rows' => $fixtureRows]);
 tsAssert(array_column($r['body']['data'], 'id') === [6, 5], 'Expenses tab returns salary & expense DESC');
+
+// 4b. Regression: explicit tab=all must NOT be misclassified as expenses due to summary SELECT aggregate
+$rAll = runSearchWorker(['auth_user' => ['username' => 'u1'], 'query' => ['tab' => 'all'], 'rows' => $fixtureRows]);
+tsAssert(
+    isset($rAll['sql'][0]) && str_contains($rAll['sql'][0], "effect IN ('expense', 'salary')"),
+    'Summary SELECT includes total_expense aggregate expression'
+);
+tsAssert(
+    $rAll['status'] === 200
+        && $rAll['body']['meta']['total'] === 9
+        && array_column($rAll['body']['data'], 'id') === [10, 8, 7, 6, 5, 4, 3, 2, 1],
+    'Explicit tab=all must return all 9 active non-mandoub u1 rows DESC'
+);
+tsAssert(
+    $rAll['body']['meta']['summary'] === [
+        'balance'       => 32000,
+        'total_in'      => 111000,
+        'total_payout'  => 30000,
+        'total_salfa'   => 20000,
+        'total_expense' => 17000,
+    ],
+    'Explicit tab=all summary aggregates must cover all 9 rows'
+);
 
 // 5. Inclusive dates
 $r = runSearchWorker(['auth_user' => ['username' => 'u1'], 'query' => ['from_date' => '2026-10-03', 'to_date' => '2026-10-05'], 'rows' => $fixtureRows]);
