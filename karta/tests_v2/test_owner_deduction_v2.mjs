@@ -395,11 +395,15 @@ test('6. owner_deduction description displays saved note (fallback "سلفة") i
   assert.equal(entryDescriptionDisplay({ effect: 'capital_deposit', description: null, note: null }), '—');
   assert.equal(entryDescriptionDisplay({ effect: 'salary', description: 'مرتب: أحمد', note: 'شهر 12' }), 'مرتب: أحمد');
 
-  // Both normal table (_renderEntries) and print output (_printTreasuryTab) use _entryDescriptionDisplay(e)
+  // Normal table (_renderEntryRow used by _renderEntries/_appendEntries) and print output (_printTreasuryTab) use _entryDescriptionDisplay(e)
+  const renderRowBlock = treasuryJs.match(/function _renderEntryRow\(e\)\s*\{[\s\S]*?\n\}/);
   const renderBlock = treasuryJs.match(/function _renderEntries\(entries\)\s*\{[\s\S]*?\n\}/);
+  const appendBlock = treasuryJs.match(/function _appendEntries\(entries\)\s*\{[\s\S]*?\n\}/);
   const printBlock = treasuryJs.match(/function _printTreasuryTab\(\)\s*\{[\s\S]*?\n\}/);
-  assert.ok(renderBlock && renderBlock[0].includes('_entryDescriptionDisplay(e)'), '_renderEntries must use _entryDescriptionDisplay(e)');
-  assert.ok(renderBlock && !renderBlock[0].includes('e.description || e.note'), '_renderEntries must not bypass _entryDescriptionDisplay(e)');
+  assert.ok(renderRowBlock && renderRowBlock[0].includes('_entryDescriptionDisplay(e)'), '_renderEntryRow must use _entryDescriptionDisplay(e)');
+  assert.ok(renderRowBlock && !renderRowBlock[0].includes('e.description || e.note'), '_renderEntryRow must not bypass _entryDescriptionDisplay(e)');
+  assert.ok(renderBlock && renderBlock[0].includes('_renderEntryRow'), '_renderEntries must render rows via _renderEntryRow');
+  assert.ok(appendBlock && appendBlock[0].includes('_renderEntryRow'), '_appendEntries must append rows via _renderEntryRow');
   assert.ok(printBlock && printBlock[0].includes('_entryDescriptionDisplay(e)'), '_printTreasuryTab must use _entryDescriptionDisplay(e)');
   assert.ok(printBlock && !printBlock[0].includes('e.description || e.note'), '_printTreasuryTab must not bypass _entryDescriptionDisplay(e)');
 });

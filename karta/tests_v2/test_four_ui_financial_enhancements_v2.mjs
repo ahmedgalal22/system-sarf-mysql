@@ -40,6 +40,7 @@ const KARTA_DIR = path.resolve(__dirname, '..');
 const elementsById = new Map();
 const docClickListeners = [];
 const docInputListeners = [];
+const docChangeListeners = [];
 const printedDocuments = [];
 
 function makeClassList(initial = []) {
@@ -216,6 +217,7 @@ const mockDocument = {
   addEventListener(type, fn) {
     if (type === 'click') docClickListeners.push(fn);
     if (type === 'input') docInputListeners.push(fn);
+    if (type === 'change') docChangeListeners.push(fn);
   },
 };
 
@@ -266,6 +268,60 @@ globalThis.fetch = async (url) => {
 
   if (u.includes('/entities/treasury/list.php')) {
     return respond({ success: true, data: mockTreasuryEntries });
+  }
+
+  if (u.includes('/entities/treasury/search.php')) {
+    const parsed = new URL(u, 'http://localhost');
+    const effectParam = parsed.searchParams.get('effect') || '';
+    const qParam = (parsed.searchParams.get('q') || '').trim().toLowerCase();
+    const forPrint = parsed.searchParams.get('for_print') === '1';
+    const limit = forPrint ? 5000 : Number(parsed.searchParams.get('limit') || 100);
+    const offset = forPrint ? 0 : Number(parsed.searchParams.get('offset') || 0);
+    const mandoub = ['bolsa_deduction', 'mandoub_cash_out', 'mandoub_cash_in', 'custody_deposit', 'custody_return'];
+    const filtered = mockTreasuryEntries.filter((e) => {
+      if (e.is_reversed) return false;
+      if (mandoub.includes(e.effect)) return false;
+      if (effectParam && e.effect !== effectParam) return false;
+      if (qParam) {
+        const matchClient = String(e.client_name || '').toLowerCase().includes(qParam);
+        const matchDesc = String(e.description || '').toLowerCase().includes(qParam);
+        if (!matchClient && !matchDesc) return false;
+      }
+      return true;
+    });
+    let total_in = 0, balance_in = 0, balance_out = 0, total_payout = 0, total_salfa = 0, total_expense = 0;
+    for (const e of filtered) {
+      const amt = Number(e.amount) || 0;
+      if (e.type === 'deposit') {
+        if (e.effect !== 'custody_return_in') total_in += amt;
+        balance_in += amt;
+      }
+      if (e.type === 'withdraw') balance_out += amt;
+      if (e.effect === 'receipt_payout') total_payout += amt;
+      if (e.effect === 'salfa') total_salfa += amt;
+      if (e.effect === 'expense' || e.effect === 'salary') total_expense += amt;
+    }
+    const pageRows = filtered.slice(offset, offset + limit);
+    return respond({
+      success: true,
+      message: 'OK',
+      data: pageRows,
+      meta: {
+        total: filtered.length,
+        returned: pageRows.length,
+        offset,
+        limit,
+        has_more: !forPrint && (offset + pageRows.length) < filtered.length,
+        summary: {
+          balance: balance_in - balance_out,
+          total_in,
+          total_payout,
+          total_salfa,
+          total_expense,
+        },
+        ...(forPrint ? { print_limit: 5000, exceeds_print_limit: filtered.length > 5000 } : {}),
+      },
+    });
   }
 
   if (u.includes('/entities/offices/list.php')) {
@@ -323,7 +379,7 @@ const { calculateRowNet } = await import('../services/financialCalculator.js');
 
 attachOfficesPageListeners();
 
-test('1. Treasury Page — Search by transaction type (#treasuryTypeSearch) and hide رصيد الخزنة when printing', async () => {
+test('1. Treasury Page — Fixed type dropdown (#treasuryTypeFilter), server search, and hide رصيد الخزنة when printing', async () => {
   mockTreasuryEntries = [
     {
       id: 101,
@@ -367,7 +423,9 @@ test('1. Treasury Page — Search by transaction type (#treasuryTypeSearch) and 
   await new Promise((r) => setTimeout(r, 30));
 
   const treasuryPageEl = elementsById.get('treasuryPage');
-  assert.ok(treasuryPageEl.innerHTML.includes('id="treasuryTypeSearch"'), 'Treasury page must render #treasuryTypeSearch');
+  assert.ok(treasuryPageEl.innerHTML.includes('id="treasuryTypeFilter"'), 'Treasury page must render #treasuryTypeFilter');
+  assert.ok(!treasuryPageEl.innerHTML.includes('id="treasuryTypeSearch"'), 'Obsolete #treasuryTypeSearch must be removed');
+  assert.ok(treasuryPageEl.innerHTML.includes('data-action="treasury-search-submit"'), 'Treasury page must render Search button');
 
   // Verify on-screen summary cards still show رصيد الخزنة with no-print class
   const summaryCardsEl = elementsById.get('treasurySummaryCards');
@@ -380,16 +438,16 @@ test('1. Treasury Page — Search by transaction type (#treasuryTypeSearch) and 
   assert.ok(tbodyEl.innerHTML.includes('دفعة من المستحق'));
   assert.ok(tbodyEl.innerHTML.includes('مصروف'));
 
-  // Filter by transaction type "دفعة من المستحق"
-  const typeSearchInput = elementsById.get('treasuryTypeSearch');
-  typeSearchInput.value = 'دفعة من المستحق';
-  for (const listener of docInputListeners) {
-    listener({
+  // Filter by fixed transaction type "salfa" (دفعة من المستحق)
+  const typeFilterEl = elementsById.get('treasuryTypeFilter');
+  typeFilterEl.value = 'salfa';
+  for (const listener of docChangeListeners) {
+    await listener({
       target: {
-        id: 'treasuryTypeSearch',
-        value: 'دفعة من المستحق',
+        id: 'treasuryTypeFilter',
+        value: 'salfa',
         classList: makeClassList(),
-        dataset: { filter: 'treasury-type-search' },
+        dataset: { filter: 'treasury-type-filter' },
         closest(sel) {
           return sel === '#treasuryPage' ? treasuryPageEl : null;
         },
@@ -402,15 +460,15 @@ test('1. Treasury Page — Search by transaction type (#treasuryTypeSearch) and 
   assert.ok(!tbodyEl.innerHTML.includes('إيداع افتتاحي'), 'Non-matching إيداع رأس مال row must be hidden');
   assert.ok(!tbodyEl.innerHTML.includes('صيانة مكتبية'), 'Non-matching مصروف row must be hidden');
 
-  // Clear type search -> all rows return
-  typeSearchInput.value = '';
-  for (const listener of docInputListeners) {
-    listener({
+  // Clear type filter -> all rows return
+  typeFilterEl.value = '';
+  for (const listener of docChangeListeners) {
+    await listener({
       target: {
-        id: 'treasuryTypeSearch',
+        id: 'treasuryTypeFilter',
         value: '',
         classList: makeClassList(),
-        dataset: { filter: 'treasury-type-search' },
+        dataset: { filter: 'treasury-type-filter' },
         closest(sel) {
           return sel === '#treasuryPage' ? treasuryPageEl : null;
         },

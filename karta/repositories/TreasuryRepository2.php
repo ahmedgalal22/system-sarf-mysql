@@ -13,6 +13,28 @@
  */
 
 class TreasuryRepo {
+    public const ALLOWED_TABS = ['all', 'payouts', 'expenses'];
+    public const ALLOWED_EFFECT_FILTERS = [
+        'capital_deposit',
+        'owner_deduction',
+        'salfa',
+        'receipt_adjustment',
+        'expense',
+        'salary',
+    ];
+    public const PAYOUT_EFFECTS = ['receipt_payout', 'salfa'];
+    public const EXPENSE_EFFECTS = ['expense', 'salary'];
+    public const MANDOUB_EFFECTS = [
+        'bolsa_deduction',
+        'mandoub_cash_out',
+        'mandoub_cash_in',
+        'custody_deposit',
+        'custody_return',
+    ];
+    public const DEFAULT_LIMIT = 100;
+    public const MAX_LIMIT = 100;
+    public const MAX_PRINT_LIMIT = 5000;
+
     private PDO $db;
     public function __construct(PDO $db) { $this->db = $db; }
 
@@ -26,6 +48,220 @@ class TreasuryRepo {
         $stmt = $this->db->prepare('SELECT * FROM treasury WHERE uuid = :uuid AND deleted_at IS NULL LIMIT 1');
         $stmt->execute([':uuid' => $uuid]);
         $r = $stmt->fetch(); return $r ?: null;
+    }
+
+    /**
+     * Escape SQL LIKE wildcard characters so user input is matched literally
+     * when paired with ESCAPE '\\'.
+     */
+    public static function escapeLikePattern(string $value): string {
+        return str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $value);
+    }
+
+    /**
+     * Build the single authoritative parameterized WHERE clause shared by
+     * Treasury summary, count, paginated search, and print queries.
+     *
+     * Strictly enforces:
+     *   - authenticated user ownership (username)
+     *   - deleted_at IS NULL
+     *   - is_reversed = 0
+     *   - tab effect semantics (preserving NULL effect rows on 'all')
+     *   - inclusive YYYY-MM-DD date boundaries
+     *   - exact effect match for the fixed 6 dropdown options
+     *   - general text search strictly on client_name and description only
+     *
+     * @return array{where: string, params: array<string, string>}
+     */
+    public static function buildSearchConditions(string $username, array $params): array {
+        $clauses = [
+            'username = :u',
+            'deleted_at IS NULL',
+            'is_reversed = 0',
+        ];
+        $bind = [':u' => $username];
+
+        $tab = $params['tab'] ?? 'all';
+        if ($tab === 'payouts') {
+            $clauses[] = "effect IN ('receipt_payout', 'salfa')";
+        } elseif ($tab === 'expenses') {
+            $clauses[] = "effect IN ('expense', 'salary')";
+        } else {
+            // Preserve NULL effect rows on 'all' (matches JS !TREASURY_MANDOUB_EFFECTS.includes(null))
+            $clauses[] = "COALESCE(effect, '') NOT IN ('bolsa_deduction', 'mandoub_cash_out', 'mandoub_cash_in', 'custody_deposit', 'custody_return')";
+        }
+
+        $hasFrom = !empty($params['from_date']);
+        $hasTo = !empty($params['to_date']);
+        if ($hasFrom) {
+            $clauses[] = '`date` >= :from_date';
+            $bind[':from_date'] = $params['from_date'];
+        }
+        if ($hasTo) {
+            // Preserve previous JS parity: when only to_date is supplied, NULL dates remain included.
+            $clauses[] = $hasFrom ? '`date` <= :to_date' : '(`date` IS NULL OR `date` <= :to_date)';
+            $bind[':to_date'] = $params['to_date'];
+        }
+
+        $effect = $params['effect'] ?? '';
+        if ($effect !== '') {
+            $clauses[] = 'effect = :effect';
+            $bind[':effect'] = $effect;
+        }
+
+        $q = trim((string)($params['q'] ?? ''));
+        if ($q !== '') {
+            $pattern = '%' . self::escapeLikePattern($q) . '%';
+            // Distinct placeholders required because PDO::ATTR_EMULATE_PREPARES => false.
+            $clauses[] = "(client_name LIKE :q_client ESCAPE '\\\\' OR description LIKE :q_desc ESCAPE '\\\\')";
+            $bind[':q_client'] = $pattern;
+            $bind[':q_desc'] = $pattern;
+        }
+
+        return [
+            'where'  => implode(' AND ', $clauses),
+            'params' => $bind,
+        ];
+    }
+
+    /**
+     * Search treasury entries for a user with server-side filtering,
+     * single-pass summary aggregation over the full filtered set, deterministic
+     * ordering, and SQL LIMIT/OFFSET pagination (or capped print retrieval).
+     *
+     * @return array{
+     *   records: array<int, array<string, mixed>>,
+     *   total: int,
+     *   summary: array<string, int>,
+     *   exceeds_print_limit?: bool
+     * }
+     */
+    public function searchForUser(string $username, array $params): array {
+        $built = self::buildSearchConditions($username, $params);
+        $whereSql = $built['where'];
+        $bind = $built['params'];
+
+        $forPrint = !empty($params['for_print']);
+        $limit = $forPrint ? self::MAX_PRINT_LIMIT : (int)($params['limit'] ?? self::DEFAULT_LIMIT);
+        $offset = $forPrint ? 0 : (int)($params['offset'] ?? 0);
+
+        // Single-pass count + summary over ALL rows matching the full filter set.
+        // Mirrors _computeFilteredSummary() formulas and NULL-effect exclusions exactly.
+        $summarySql = "
+            SELECT
+                COUNT(*) AS total_count,
+                CAST(COALESCE(SUM(CASE
+                    WHEN COALESCE(effect, '') NOT IN ('bolsa_deduction','mandoub_cash_out','mandoub_cash_in','custody_deposit','custody_return')
+                     AND type = 'deposit'
+                     AND COALESCE(effect, '') <> 'custody_return_in'
+                    THEN amount ELSE 0 END), 0) AS SIGNED) AS total_in,
+                CAST(COALESCE(SUM(CASE
+                    WHEN COALESCE(effect, '') NOT IN ('bolsa_deduction','mandoub_cash_out','mandoub_cash_in','custody_deposit','custody_return')
+                     AND type = 'deposit'
+                    THEN amount ELSE 0 END), 0) AS SIGNED) AS balance_in,
+                CAST(COALESCE(SUM(CASE
+                    WHEN COALESCE(effect, '') NOT IN ('bolsa_deduction','mandoub_cash_out','mandoub_cash_in','custody_deposit','custody_return')
+                     AND type = 'withdraw'
+                    THEN amount ELSE 0 END), 0) AS SIGNED) AS balance_out,
+                CAST(COALESCE(SUM(CASE
+                    WHEN COALESCE(effect, '') NOT IN ('bolsa_deduction','mandoub_cash_out','mandoub_cash_in','custody_deposit','custody_return')
+                     AND effect = 'receipt_payout'
+                    THEN amount ELSE 0 END), 0) AS SIGNED) AS total_payout,
+                CAST(COALESCE(SUM(CASE
+                    WHEN COALESCE(effect, '') NOT IN ('bolsa_deduction','mandoub_cash_out','mandoub_cash_in','custody_deposit','custody_return')
+                     AND effect = 'salfa'
+                    THEN amount ELSE 0 END), 0) AS SIGNED) AS total_salfa,
+                CAST(COALESCE(SUM(CASE
+                    WHEN COALESCE(effect, '') NOT IN ('bolsa_deduction','mandoub_cash_out','mandoub_cash_in','custody_deposit','custody_return')
+                     AND effect IN ('expense', 'salary')
+                    THEN amount ELSE 0 END), 0) AS SIGNED) AS total_expense
+            FROM treasury
+            WHERE {$whereSql}
+        ";
+
+        $summaryStmt = $this->db->prepare($summarySql);
+        foreach ($bind as $key => $value) {
+            $summaryStmt->bindValue($key, $value, PDO::PARAM_STR);
+        }
+        $summaryStmt->execute();
+        $summaryRow = $summaryStmt->fetch() ?: [];
+
+        $total = (int)($summaryRow['total_count'] ?? 0);
+        $balanceIn = (int)($summaryRow['balance_in'] ?? 0);
+        $balanceOut = (int)($summaryRow['balance_out'] ?? 0);
+
+        $summary = [
+            'balance'       => $balanceIn - $balanceOut,
+            'total_in'      => (int)($summaryRow['total_in'] ?? 0),
+            'total_payout'  => (int)($summaryRow['total_payout'] ?? 0),
+            'total_salfa'   => (int)($summaryRow['total_salfa'] ?? 0),
+            'total_expense' => (int)($summaryRow['total_expense'] ?? 0),
+        ];
+
+        // Print cap enforcement: never fetch or return partial rows above MAX_PRINT_LIMIT.
+        if ($forPrint && $total > self::MAX_PRINT_LIMIT) {
+            return [
+                'records'             => [],
+                'total'               => $total,
+                'summary'             => $summary,
+                'exceeds_print_limit' => true,
+            ];
+        }
+
+        if ($total === 0 || ($offset >= $total && !$forPrint)) {
+            $result = [
+                'records' => [],
+                'total'   => $total,
+                'summary' => $summary,
+            ];
+            if ($forPrint) {
+                $result['exceeds_print_limit'] = false;
+            }
+            return $result;
+        }
+
+        $dataSql = "
+            SELECT *
+            FROM treasury
+            WHERE {$whereSql}
+            ORDER BY
+                COALESCE(
+                    NULLIF(REPLACE(REPLACE(TRIM(applied_at), 'T', ' '), 'Z', ''), ''),
+                    CASE WHEN `date` IS NOT NULL THEN CONCAT(`date`, ' 00:00:00') ELSE NULL END,
+                    '1970-01-01 00:00:00'
+                ) DESC,
+                id DESC
+            LIMIT :limit OFFSET :offset
+        ";
+
+        $dataStmt = $this->db->prepare($dataSql);
+        foreach ($bind as $key => $value) {
+            $dataStmt->bindValue($key, $value, PDO::PARAM_STR);
+        }
+        $dataStmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $dataStmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $dataStmt->execute();
+        $records = $dataStmt->fetchAll();
+
+        foreach ($records as &$row) {
+            if (array_key_exists('amount', $row)) {
+                $row['amount'] = (int)$row['amount'];
+            }
+            if (array_key_exists('is_reversed', $row)) {
+                $row['is_reversed'] = (int)$row['is_reversed'];
+            }
+        }
+        unset($row);
+
+        $result = [
+            'records' => $records,
+            'total'   => $total,
+            'summary' => $summary,
+        ];
+        if ($forPrint) {
+            $result['exceeds_print_limit'] = false;
+        }
+        return $result;
     }
 
     public function getAllByUsername(string $username): array {

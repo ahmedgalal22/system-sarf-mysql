@@ -62,7 +62,7 @@ test('Home boot leaves All Forms cold until entry; hidden changes refresh once o
   const editorLists = requests().filter(path => /\/entities\/(vehicleOwners|offices|drivers|receipts)\//.test(path));
   assert.deepEqual(editorLists, ['/api/entities/vehicleOwners/list.php', '/api/entities/offices/list.php?username=fixture',
     '/api/entities/drivers/list.php?by_username=fixture']);
-  assert.ok(requests().includes('/api/entities/treasury/list.php?username=fixture'));
+  assert.ok(requests().some(path => path.startsWith('/api/entities/treasury/search.php?')));
   assert.equal(SyncService.isRunning(), true, 'boot completed without releasing any receipt response');
   assert.equal(storage.get('karta_v2_last_page'), 'homePage');
   assert.equal(nodes.homePage.classList.contains('hidden'), false);
@@ -104,8 +104,10 @@ test('Home boot leaves All Forms cold until entry; hidden changes refresh once o
   await drain();
   assert.equal(nodes.treasuryPage.classList.contains('hidden'), false);
   assert.equal(nodes.homePage.classList.contains('hidden'), true);
-  assert.deepEqual(requests().slice(before), ['/api/entities/treasury/list.php?username=fixture'],
-    'Treasury still loads its own list; its hidden Home render adds nothing');
+  assert.equal(requests().slice(before).length, 1,
+    'Treasury loads once via search.php; its hidden Home render adds nothing');
+  assert.ok(requests().slice(before)[0].startsWith('/api/entities/treasury/search.php?'),
+    'Treasury page must use the dedicated search endpoint');
 
   // Distinct turns, not just a synchronous event burst. Other pages are free to refresh.
   for (const type of changeTypes) {

@@ -21,23 +21,20 @@
  *            search input's value is lost and the search placeholder is baked
  *            at shell-render time (not re-synced on tab switch).
  *            FIX: _renderShell() is idempotent — only runs once per lifecycle.
- *                 Tab changes update the search placeholder via _refreshPage().
+ *                 Search placeholder is fixed to client_name and description search.
  *
  *   ISSUE-2: _printTreasuryTab() parses financial totals by scraping
  *            summary-card DOM text.  This is DOM-driven finance.
- *            FIX: Print now reads from a cached `_lastRenderedEntries` array
- *                 and `_lastRenderedSummary` object — raw data only.
+ *            FIX: Print fetches all matching raw rows and summary directly from
+ *                 /api/entities/treasury/search.php?for_print=1 (capped at 5,000).
  *
  *   ISSUE-3: (resolved — rebalance removed, receipts are immutable snapshots)
  *
  *   ISSUE-4: (resolved — rebalance removed, receipts are immutable snapshots)
  *
- *   ISSUE-5: getSummary() is dead code — never called.  _refreshPage()
- *            computes summaries via _computeFilteredSummary() which is a
- *            duplicate of getSummary() logic.  Two calculation paths.
- *            FIX: getSummary() is retained (public API), but
- *                 _computeFilteredSummary() now uses Money.toCents()
- *                 consistently (was already correct, verified).
+ *   ISSUE-5: getSummary() is retained for public API compatibility. The Treasury
+ *            page now consumes server-computed summaries from search.php so the
+ *            full filtered subset is aggregated on the database server.
  *
  *   ISSUE-6: _refreshPage() has no async guard — rapid filter clicks or
  *            search typing can interleave, causing stale renders.
@@ -131,6 +128,18 @@ const TREASURY_TAB = Object.freeze({
   PAYOUTS  : 'payouts',
   EXPENSES : 'expenses',
 });
+
+const TREASURY_TYPE_FILTER_OPTIONS = Object.freeze([
+  Object.freeze({ value: TREASURY_EFFECT.CAPITAL_DEPOSIT,    label: 'إيداع رأس مال' }),
+  Object.freeze({ value: TREASURY_EFFECT.OWNER_DEDUCTION,    label: 'سلفة' }),
+  Object.freeze({ value: TREASURY_EFFECT.SALFA,              label: 'دفعة من المستحق' }),
+  Object.freeze({ value: TREASURY_EFFECT.RECEIPT_ADJUSTMENT, label: 'فرق تعديل نموذج' }),
+  Object.freeze({ value: TREASURY_EFFECT.EXPENSE,            label: 'مصروف' }),
+  Object.freeze({ value: TREASURY_EFFECT.SALARY,             label: 'مرتب' }),
+]);
+
+const TREASURY_PAGE_SIZE = 100;
+const TREASURY_PRINT_LIMIT = 5000;
 
 const ACCOUNT_TYPE = Object.freeze({
   CASH     : 'cash',
@@ -681,33 +690,57 @@ const TreasuryService = Object.freeze({
 // UI State
 // ═══════════════════════════════════════════════════════════════════════════════
 
-const STATE = {
-  tab: TREASURY_TAB.ALL,
-  from: '',
-  to: '',
-  editingId: null,
-  search: { all: '', payouts: '', expenses: '' },
-  typeSearch: { all: '', payouts: '', expenses: '' },
-  _salfaClients: [],       // ISSUE-7 FIX: client list stored in state, not on DOM node
-  _ownerDeductionClients: [], // Dedicated owner list for independent خصم modal
-  _shellRendered: false,   // ISSUE-1 FIX: idempotent shell rendering
-};
-
-function _normalizeTreasurySearchText(value) {
-  return String(value ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ة/g, 'ه')
-    .replace(/\s+/g, ' ');
+function _emptySummary() {
+  return { balance: 0, total_in: 0, total_payout: 0, total_salfa: 0, total_expense: 0 };
 }
 
-// ── Render-cache for data-driven print (ISSUE-2 FIX) ──
-let _lastRenderedEntries = [];
-let _lastRenderedSummary = { balance: 0, total_in: 0, total_payout: 0, total_salfa: 0, total_expense: 0 };
+function _decimalizeSummary(summary) {
+  const s = summary || {};
+  return {
+    balance: Money.toDecimal(s.balance),
+    total_in: Money.toDecimal(s.total_in),
+    total_payout: Money.toDecimal(s.total_payout),
+    total_salfa: Money.toDecimal(s.total_salfa),
+    total_expense: Money.toDecimal(s.total_expense),
+  };
+}
+
+function _defaultQuery() {
+  return {
+    tab: TREASURY_TAB.ALL,
+    from: '',
+    to: '',
+    q: '',
+    effect: '',
+  };
+}
+
+const STATE = {
+  applied: _defaultQuery(), // Single source of truth for the currently displayed result set
+  draftSearch: '',          // Live input text — never sent until Search/Enter
+  editingId: null,
+  entries: [],              // Currently loaded batches for STATE.applied (deduplicated)
+  summary: _emptySummary(), // Server-computed summary over the full STATE.applied set
+  total: 0,                 // Total matching rows on server for STATE.applied
+  offset: 0,                // Next pagination offset for STATE.applied (advanced only on success)
+  hasMore: false,           // Whether server has more matching rows for STATE.applied
+  hasLoaded: false,         // True once at least one search for STATE.applied succeeded
+  _salfaClients: [],        // ISSUE-7 FIX: client list stored in state, not on DOM node
+  _ownerDeductionClients: [], // Dedicated owner list for independent خصم modal
+  _shellRendered: false,    // ISSUE-1 FIX: idempotent shell rendering
+};
 
 // ── Async generation counter (ISSUE-6 FIX) ──
 let _refreshGen = 0;
+
+// ── Generation-scoped Load More & Print concurrency guards ──
+let _loadMoreGen = 0;          // Non-zero when a Load More request is active for that _refreshGen
+let _loadMoreConfirmGen = null;// _refreshGen owning the currently open Load More confirmation modal
+let _isPrintingTreasury = false;
+
+function _isLoadMoreActive() {
+  return _loadMoreGen !== 0 && _loadMoreGen === _refreshGen;
+}
 
 // ── Suppress event-driven refresh when a UI handler will refresh explicitly ──
 // Set to true before calling a TreasuryService method that dispatches
@@ -715,12 +748,14 @@ let _refreshGen = 0;
 // The UI handler then calls _refreshPage() itself — single execution path.
 let _suppressEventRefresh = false;
 
-function _setQuickRange(days) {
+function _computeQuickRange(days) {
   const to = new Date();
   const from = new Date(to);
   from.setDate(from.getDate() - (days - 1));
-  STATE.from = DateUtils.toLocalDate(from);
-  STATE.to = DateUtils.toLocalDate(to);
+  return {
+    from: DateUtils.toLocalDate(from),
+    to: DateUtils.toLocalDate(to),
+  };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -787,14 +822,20 @@ function _renderShell() {
       <!-- Search + Print -->
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap;">
         <input id="treasurySearch" type="text" class="ent-search-input" style="flex:1;min-width:200px;padding:10px 16px;border:1.5px solid #d1d5db;border-radius:12px;font-family:inherit;font-size:0.875rem;outline:none;"
-          placeholder="🔍 ابحث داخل جميع الحركات..."
+          placeholder="🔍 ابحث باسم العميل أو الوصف..."
+          aria-label="ابحث باسم العميل أو الوصف"
           value="">
-        <input id="treasuryTypeSearch" data-filter="treasury-type-search" type="text" class="ent-search-input" style="flex:0 1 240px;min-width:180px;padding:10px 16px;border:1.5px solid #d1d5db;border-radius:12px;font-family:inherit;font-size:0.875rem;outline:none;"
-          placeholder="🔍 بحث بالنوع..."
-          aria-label="بحث بالنوع"
-          value="">
+        <button type="button" data-action="treasury-search-submit" class="btn btn-primary btn-sm" style="padding:10px 18px;border-radius:12px;font-weight:700;white-space:nowrap;">🔍 بحث</button>
+        <select id="treasuryTypeFilter" data-filter="treasury-type-filter" class="ent-search-input" style="flex:0 1 220px;min-width:180px;padding:10px 14px;border:1.5px solid #d1d5db;border-radius:12px;font-family:inherit;font-size:0.875rem;outline:none;background:#fff;"
+          aria-label="تصفية حسب نوع الحركة">
+          <option value="">كل الأنواع</option>
+          ${TREASURY_TYPE_FILTER_OPTIONS.map(opt => `<option value="${_esc(opt.value)}">${_esc(opt.label)}</option>`).join('\n          ')}
+        </select>
         <button type="button" data-action="treasury-print-tab" style="background:linear-gradient(135deg,#7c3aed,#6d28d9);color:#fff;border:none;border-radius:12px;padding:8px 18px;font-weight:700;font-size:0.8125rem;cursor:pointer;font-family:inherit;white-space:nowrap;box-shadow:0 2px 8px rgba(124,58,237,0.3);">🖨️ طباعة</button>
       </div>
+
+      <!-- Search Status / Feedback -->
+      <div id="treasurySearchStatus" class="text-xs mb-2" role="status" aria-live="polite" style="min-height:18px;"></div>
 
       <!-- Entries Table -->
       <div class="table-wrapper overflow-x-auto">
@@ -812,6 +853,11 @@ function _renderShell() {
           </thead>
           <tbody id="treasuryTableBody"></tbody>
         </table>
+      </div>
+
+      <!-- Incremental Loading -->
+      <div id="treasuryLoadMoreWrap" class="hidden" style="display:none;justify-content:center;margin-top:14px;">
+        <button type="button" id="treasuryLoadMoreBtn" data-action="treasury-load-more" class="btn btn-secondary btn-sm" style="padding:10px 24px;border-radius:12px;font-weight:700;">تحميل المزيد</button>
       </div>
     </div>
   `;
@@ -838,21 +884,10 @@ function _renderSummary(summary) {
   `;
 }
 
-function _renderEntries(entries) {
-  const tbody = document.getElementById('treasuryTableBody');
-  if (!tbody) return;
-
-  if (!entries.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="text-center text-muted p-6">لا توجد حركات في هذه الفترة</td></tr>`;
-    return;
-  }
-
-  const editableEffects = TREASURY_EDITABLE_EFFECTS;
-
-  tbody.innerHTML = entries.map(e => {
-    const isEditable = editableEffects.includes(e.effect);
-    const dirClass = _directionClass(e.type);
-    return `
+function _renderEntryRow(e) {
+  const isEditable = TREASURY_EDITABLE_EFFECTS.includes(e.effect);
+  const dirClass = _directionClass(e.type);
+  return `
       <tr data-entry-id="${_esc(e.id)}">
         <td>${_dateDisplay(e.date)}</td>
         <td>${_timeDisplay(e.applied_at)}</td>
@@ -870,32 +905,75 @@ function _renderEntries(entries) {
         </td>
       </tr>
     `;
-  }).join('');
+}
+
+function _renderEntries(entries) {
+  const tbody = document.getElementById('treasuryTableBody');
+  if (!tbody) return;
+
+  if (!entries.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="text-center text-muted p-6">لا توجد حركات مطابقة</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = entries.map(_renderEntryRow).join('');
+}
+
+function _appendEntries(entries) {
+  if (!entries.length) return;
+  const tbody = document.getElementById('treasuryTableBody');
+  if (!tbody) return;
+  tbody.insertAdjacentHTML('beforeend', entries.map(_renderEntryRow).join(''));
+}
+
+function _setSearchStatus(message, kind = 'info') {
+  const el = document.getElementById('treasurySearchStatus');
+  if (!el) return;
+  el.textContent = message || '';
+  if (kind === 'error') {
+    el.style.color = '#dc2626';
+    el.style.fontWeight = '600';
+  } else {
+    el.style.color = '#4b5563';
+    el.style.fontWeight = '400';
+  }
+}
+
+function _updateLoadMoreUI() {
+  const wrap = document.getElementById('treasuryLoadMoreWrap');
+  const btn = document.getElementById('treasuryLoadMoreBtn');
+  const activeLoading = _isLoadMoreActive();
+  if (wrap) {
+    const show = Boolean(STATE.hasLoaded && STATE.hasMore);
+    wrap.classList.toggle('hidden', !show);
+    wrap.style.display = show ? 'flex' : 'none';
+  }
+  if (btn) {
+    btn.disabled = activeLoading;
+    btn.textContent = activeLoading ? 'جاري التحميل...' : 'تحميل المزيد';
+  }
 }
 
 function _renderTabs() {
   const page = document.getElementById('treasuryPage');
   if (!page) return;
   page.querySelectorAll('[data-action="treasury-tab"]').forEach(btn => {
-    btn.classList.toggle('active-purple', btn.dataset.tab === STATE.tab);
+    btn.classList.toggle('active-purple', btn.dataset.tab === STATE.applied.tab);
   });
 }
 
-/**
- * Update the search input placeholder to match the current tab.
- * Called from _refreshPage() so it stays in sync after tab switches
- * without re-rendering the shell.
- */
-function _syncSearchPlaceholder() {
+function _syncSearchControls() {
+  const fromEl = document.getElementById('treasuryFrom');
+  const toEl = document.getElementById('treasuryTo');
+  if (fromEl) fromEl.value = STATE.applied.from || '';
+  if (toEl) toEl.value = STATE.applied.to || '';
+
+  // Keep user's unsubmitted draft in the text input
   const searchEl = document.getElementById('treasurySearch');
-  if (!searchEl) return;
-  if (STATE.tab === TREASURY_TAB.PAYOUTS) {
-    searchEl.placeholder = '🔍 ابحث داخل صرف الكارتات والسلفيات...';
-  } else if (STATE.tab === TREASURY_TAB.EXPENSES) {
-    searchEl.placeholder = '🔍 ابحث داخل المصروفات والمرتبات...';
-  } else {
-    searchEl.placeholder = '🔍 ابحث داخل جميع الحركات...';
-  }
+  if (searchEl) searchEl.value = STATE.draftSearch || '';
+
+  const typeFilterEl = document.getElementById('treasuryTypeFilter');
+  if (typeFilterEl) typeFilterEl.value = STATE.applied.effect || '';
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1377,190 +1455,329 @@ async function _saveExpense() {
 // Print — Data-Driven (ISSUE-2 FIX)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/**
- * Print the current treasury tab.
- *
- * ISSUE-2 FIX: Previously scraped DOM text for amounts and summary cards.
- * Now reads exclusively from _lastRenderedEntries and _lastRenderedSummary
- * (raw data cached on each _refreshPage()).
- *
- * Zero DOM-driven financial values.
- */
-function _printTreasuryTab() {
-  const tabLabels = { all: 'جميع الحركات', payouts: 'صرف كارتات وسلفيات', expenses: 'مصروفات ومرتبات' };
-  const tabTitle = tabLabels[STATE.tab] || 'الخزنة';
-
-  const entries = _lastRenderedEntries;
-  if (!entries.length) { alert('لا توجد حركات للطباعة'); return; }
-
-  const summary = _lastRenderedSummary;
-
-  let tableRows = '';
-  for (const e of entries) {
-    const dirSign = e.type === TREASURY_ENTRY_TYPE.DEPOSIT ? '+' : '-';
-    const amountDisplay = `${dirSign}${Money.fmt(e.amount)}`;
-    tableRows += `<tr>
-      <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:center;">${_esc(_dateDisplay(e.date))}</td>
-      <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:center;">${_esc(_timeDisplay(e.applied_at))}</td>
-      <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:right;">${_esc(_typeIcon(e.type))} ${_esc(_effectLabel(e.effect))}</td>
-      <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:right;">${_esc(_entryDescriptionDisplay(e))}</td>
-      <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:right;">${_esc(e.client_name || e.employee_name || '—')}</td>
-      <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:center;font-weight:700;">${amountDisplay}</td>
-    </tr>`;
+function _closeLoadMoreModalIfOpen() {
+  const hadConfirm = Boolean(document.querySelector('#treasuryModal [data-action="treasury-load-more-confirm"]'));
+  if (hadConfirm) {
+    _closeModal();
   }
-
-  // Build summary cards from raw data (رصيد الخزنة is intentionally excluded in print)
-  const summaryItems = [
-    { label: 'إجمالي الداخل', value: Money.fmt(summary.total_in) },
-    { label: 'صرف الكارتات', value: Money.fmt(summary.total_payout) },
-    { label: 'السلفيات', value: Money.fmt(summary.total_salfa) },
-    { label: 'المصروفات والمرتبات', value: Money.fmt(summary.total_expense) },
-  ];
-
-  const summaryHTML = '<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">'
-    + summaryItems.map(item =>
-      `<div style="flex:1;min-width:100px;border:1px solid #cbd5e1;border-radius:6px;padding:8px 12px;text-align:center;"><div style="font-size:8pt;color:#6b7280;">${_esc(item.label)}</div><div style="font-size:14pt;font-weight:800;color:#1e3a8a;">${item.value}</div></div>`
-    ).join('')
-    + '</div>';
-
-  const now = new Date();
-  const dateStr = now.toLocaleDateString('ar-EG', { dateStyle: 'full' });
-  const timeStr = now.toLocaleTimeString('ar-EG', { timeStyle: 'short' });
-
-  const body = `
-    <div style="text-align:center;margin-bottom:16px;border-bottom:2px solid #1e3a8a;padding-bottom:10px;">
-      <h2 style="margin:0;color:#1e3a8a;font-size:16pt;">الخزنة — ${_esc(tabTitle)}</h2>
-      <p style="margin:4px 0 0;color:#6b7280;font-size:9pt;">${dateStr} — ${timeStr}</p>
-    </div>
-    <table style="width:100%;border-collapse:collapse;">
-      <thead>
-        <tr>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">التاريخ</th>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">الوقت</th>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">النوع</th>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">الوصف</th>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">الشخص</th>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">المبلغ</th>
-        </tr>
-      </thead>
-      <tbody>${tableRows}</tbody>
-    </table>
-    ${summaryHTML}`;
-
-  printHTML(buildPrintDocument({
-    title: 'طباعة الخزنة — ' + tabTitle,
-    body,
-    orientation: 'landscape',
-    extraCSS: `
-      .treasury-balance-col,
-      .treasury-balance-card,
-      [data-col="treasury-balance"],
-      [data-summary-card="treasury-balance"] {
-        display: none !important;
-      }
-    `,
-  }), { id: 'treasury-print-iframe' });
+  _loadMoreConfirmGen = null;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Refresh
-// ═══════════════════════════════════════════════════════════════════════════════
-
-function _computeFilteredSummary(entries) {
-  let total_in = 0;
-  let total_payout = 0;
-  let total_salfa = 0;
-  let total_expense = 0;
-  let balance_in = 0;
-  let balance_out = 0;
-
-  for (const e of entries) {
-    if (TREASURY_MANDOUB_EFFECTS.includes(e.effect)) continue;
-    const amt = Money.toCents(e.amount);
-    if (e.type === TREASURY_ENTRY_TYPE.DEPOSIT) {
-      if (e.effect !== EFFECTS.CUSTODY_RETURN_IN) total_in += amt;
-      balance_in += amt;
-    }
-    if (e.type === TREASURY_ENTRY_TYPE.WITHDRAW) balance_out += amt;
-    if (e.effect === EFFECTS.RECEIPT_PAYOUT) total_payout += amt;
-    if (e.effect === EFFECTS.SALFA) total_salfa += amt;
-    if (e.effect === EFFECTS.EXPENSE || e.effect === EFFECTS.SALARY) total_expense += amt;
-  }
-
-  return {
-    balance: Money.toDecimal(balance_in - balance_out),
-    total_in: Money.toDecimal(total_in),
-    total_payout: Money.toDecimal(total_payout),
-    total_salfa: Money.toDecimal(total_salfa),
-    total_expense: Money.toDecimal(total_expense),
+function _buildSearchQuery(querySpec = STATE.applied, offset = 0, extra = {}) {
+  const q = querySpec || STATE.applied;
+  const query = {
+    tab: q.tab,
+    from_date: q.from,
+    to_date: q.to,
+    q: q.q,
+    effect: q.effect,
+    ...extra,
   };
+  if (extra.for_print) {
+    query.offset = 0;
+  } else {
+    query.limit = TREASURY_PAGE_SIZE;
+    query.offset = offset;
+  }
+  return query;
 }
 
 /**
- * _refreshPage — master refresh function.
- *
- * ISSUE-6 FIX: Uses a generation counter to discard stale async results.
- * If a newer _refreshPage() call starts before this one finishes fetching,
- * this call's render is silently discarded — preventing stale data display.
- *
- * This also updates the search placeholder (ISSUE-1 FIX) so tab switches
- * update it without re-rendering the shell.
+ * Print all matching treasury movements for the currently applied filters.
+ * Fetches from the server independently of the currently loaded on-screen batches.
+ * Refuses to print partial reports if total matching movements exceed 5,000.
  */
-async function _refreshPage(options = {}) {
+async function _printTreasuryTab() {
+  if (_isPrintingTreasury) return;
+  _isPrintingTreasury = true;
+
+  const printQuery = { ...STATE.applied };
+  const printBtn = document.querySelector('#treasuryPage [data-action="treasury-print-tab"]');
+  if (printBtn) printBtn.disabled = true;
+  _setSearchStatus('جاري تجهيز بيانات الطباعة...');
+
+  try {
+    const res = await TreasuryRepository.search(_buildSearchQuery(printQuery, 0, { for_print: 1 }));
+    if (!res?.success) {
+      const msg = res?.message || 'تعذر تحميل بيانات الطباعة من الخادم';
+      _setSearchStatus(msg, 'error');
+      alert(msg);
+      return;
+    }
+
+    const meta = res.meta || {};
+    if (meta.exceeds_print_limit) {
+      const limit = Number(meta.print_limit) || TREASURY_PRINT_LIMIT;
+      const total = Number(meta.total) || 0;
+      const msg = `عدد الحركات المطابقة (${total}) يتجاوز الحد الأقصى للطباعة (${limit} حركة). يرجى تضييق نطاق البحث أو الفترة الزمنية.`;
+      _setSearchStatus(msg, 'error');
+      alert(msg);
+      return;
+    }
+
+    const entries = (Array.isArray(res.data) ? res.data : []).map(Money.decimalizeRecord);
+    if (!entries.length) {
+      _setSearchStatus('');
+      alert('لا توجد حركات للطباعة');
+      return;
+    }
+
+    const summary = _decimalizeSummary(meta.summary);
+    const tabLabels = { all: 'جميع الحركات', payouts: 'صرف كارتات وسلفيات', expenses: 'مصروفات ومرتبات' };
+    const tabTitle = tabLabels[printQuery.tab] || 'الخزنة';
+
+    let tableRows = '';
+    for (const e of entries) {
+      const dirSign = e.type === TREASURY_ENTRY_TYPE.DEPOSIT ? '+' : '-';
+      const amountDisplay = `${dirSign}${Money.fmt(e.amount)}`;
+      tableRows += `<tr>
+        <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:center;">${_esc(_dateDisplay(e.date))}</td>
+        <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:center;">${_esc(_timeDisplay(e.applied_at))}</td>
+        <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:right;">${_esc(_typeIcon(e.type))} ${_esc(_effectLabel(e.effect))}</td>
+        <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:right;">${_esc(_entryDescriptionDisplay(e))}</td>
+        <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:right;">${_esc(e.client_name || e.employee_name || '—')}</td>
+        <td style="padding:6px 8px;border:1px solid #d1d5db;text-align:center;font-weight:700;">${amountDisplay}</td>
+      </tr>`;
+    }
+
+    // Build summary cards from server data (رصيد الخزنة is intentionally excluded in print)
+    const summaryItems = [
+      { label: 'إجمالي الداخل', value: Money.fmt(summary.total_in) },
+      { label: 'صرف الكارتات', value: Money.fmt(summary.total_payout) },
+      { label: 'السلفيات', value: Money.fmt(summary.total_salfa) },
+      { label: 'المصروفات والمرتبات', value: Money.fmt(summary.total_expense) },
+    ];
+
+    const summaryHTML = '<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">'
+      + summaryItems.map(item =>
+        `<div style="flex:1;min-width:100px;border:1px solid #cbd5e1;border-radius:6px;padding:8px 12px;text-align:center;"><div style="font-size:8pt;color:#6b7280;">${_esc(item.label)}</div><div style="font-size:14pt;font-weight:800;color:#1e3a8a;">${item.value}</div></div>`
+      ).join('')
+      + '</div>';
+
+    const now = new Date();
+    const dateStr = now.toLocaleDateString('ar-EG', { dateStyle: 'full' });
+    const timeStr = now.toLocaleTimeString('ar-EG', { timeStyle: 'short' });
+
+    const body = `
+      <div style="text-align:center;margin-bottom:16px;border-bottom:2px solid #1e3a8a;padding-bottom:10px;">
+        <h2 style="margin:0;color:#1e3a8a;font-size:16pt;">الخزنة — ${_esc(tabTitle)}</h2>
+        <p style="margin:4px 0 0;color:#6b7280;font-size:9pt;">${dateStr} — ${timeStr}</p>
+      </div>
+      <table style="width:100%;border-collapse:collapse;">
+        <thead>
+          <tr>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">التاريخ</th>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">الوقت</th>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">النوع</th>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">الوصف</th>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">الشخص</th>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #1e3a8a;font-size:9pt;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact;">المبلغ</th>
+          </tr>
+        </thead>
+        <tbody>${tableRows}</tbody>
+      </table>
+      ${summaryHTML}`;
+
+    printHTML(buildPrintDocument({
+      title: 'طباعة الخزنة — ' + tabTitle,
+      body,
+      orientation: 'landscape',
+      extraCSS: `
+        .treasury-balance-col,
+        .treasury-balance-card,
+        [data-col="treasury-balance"],
+        [data-summary-card="treasury-balance"] {
+          display: none !important;
+        }
+      `,
+    }), { id: 'treasury-print-iframe' });
+
+    _setSearchStatus(STATE.total > 0 ? `عرض ${STATE.entries.length} من ${STATE.total} حركة` : '');
+  } catch (err) {
+    const msg = err?.message || 'تعذر تجهيز الطباعة';
+    _setSearchStatus(msg, 'error');
+    alert(msg);
+  } finally {
+    _isPrintingTreasury = false;
+    if (printBtn) printBtn.disabled = false;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Refresh & Incremental Loading
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function _formatLoadedStatus() {
+  if (STATE.total <= 0) return '';
+  return `عرض ${STATE.entries.length} من ${STATE.total} حركة`;
+}
+
+/**
+ * _refreshPage — execute a fresh server-side search from offset 0.
+ *
+ * Uses a generation counter (_refreshGen) to discard stale async results.
+ * STATE.applied (along with entries/summary/total/offset/hasMore) is committed
+ * atomically ONLY on success so visible filters and loaded rows never conflict.
+ * Any open Load More confirmation dialog belonging to an earlier generation is
+ * immediately closed/invalidated.
+ */
+async function _refreshPage(options = {}, nextQuery = null) {
   const gen = ++_refreshGen;
-  const username = _currentUsername();
-  const filters = { from: STATE.from, to: STATE.to, tab: STATE.tab };
+  _loadMoreGen = 0; // Supersede any prior generation's Load More loading state
+  _closeLoadMoreModalIfOpen();
 
-  const allEntries = await TreasuryService.getEntries(username, filters, options);
+  const targetQuery = {
+    ...STATE.applied,
+    ...(nextQuery || {}),
+  };
 
-  // Stale check: if another refresh started while we were fetching, abort
+  _setSearchStatus('جاري تحميل الحركات...');
+
+  const loadMoreBtn = document.getElementById('treasuryLoadMoreBtn');
+  if (loadMoreBtn) loadMoreBtn.disabled = true;
+
+  let res;
+  try {
+    res = await TreasuryRepository.search(_buildSearchQuery(targetQuery, 0), options);
+  } catch (err) {
+    if (gen !== _refreshGen) return;
+    _renderTabs();
+    _syncSearchControls();
+    _updateLoadMoreUI();
+    _setSearchStatus(err?.message || 'تعذر تحميل حركات الخزنة', 'error');
+    return;
+  }
+
+  // Stale check: discard if a newer search started while this request was in flight
   if (gen !== _refreshGen) return;
 
-  // Apply search filters (general search + transaction type search)
-  const query = (STATE.search[STATE.tab] || '').trim().toLowerCase();
-  const typeQuery = _normalizeTreasurySearchText(STATE.typeSearch[STATE.tab] || '');
-  const filteredEntries = allEntries.filter(e => {
-    if (query) {
-      const hay = [
-        e.note, e.description, e.client_name, e.employee_name,
-        e.receipt_number, _effectLabel(e.effect),
-        String(e.amount), e.date, e.reference_id,
-      ].join(' ').toLowerCase();
-      if (!hay.includes(query)) return false;
-    }
-    if (typeQuery) {
-      const displayedType = `${_typeIcon(e.type)} ${_effectLabel(e.effect)}`;
-      const typeHay = _normalizeTreasurySearchText(displayedType);
-      if (!typeHay.includes(typeQuery)) return false;
-    }
-    return true;
-  });
+  if (!res?.success) {
+    _renderTabs();
+    _syncSearchControls();
+    _updateLoadMoreUI();
+    _setSearchStatus(res?.message || 'تعذر تحميل حركات الخزنة', 'error');
+    return;
+  }
 
-  // Cache for data-driven print (ISSUE-2 FIX)
-  _lastRenderedEntries = filteredEntries;
+  const meta = res.meta || {};
+  const rows = (Array.isArray(res.data) ? res.data : []).map(Money.decimalizeRecord);
 
-  // Compute summary from filtered entries only
-  const filteredSummary = _computeFilteredSummary(filteredEntries);
+  // Deduplicate defensively even within the first batch
+  const seen = new Set();
+  const uniqueRows = [];
+  for (const row of rows) {
+    const key = String(row.id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueRows.push(row);
+  }
 
-  // Cache summary for print (ISSUE-2 FIX)
-  _lastRenderedSummary = filteredSummary;
+  // Commit applied query + results atomically on success only
+  STATE.applied = targetQuery;
+  STATE.entries = uniqueRows;
+  STATE.summary = _decimalizeSummary(meta.summary);
+  STATE.total = Number(meta.total) || 0;
+  STATE.offset = (Number(meta.offset) || 0) + (meta.returned !== undefined ? Number(meta.returned) : rows.length);
+  STATE.hasMore = Boolean(meta.has_more);
+  STATE.hasLoaded = true;
 
-  _renderSummary(filteredSummary);
-  _renderEntries(filteredEntries);
+  _renderSummary(STATE.summary);
+  _renderEntries(STATE.entries);
   _renderTabs();
+  _syncSearchControls();
+  _updateLoadMoreUI();
+  _setSearchStatus(_formatLoadedStatus());
+}
 
-  // Sync inputs
-  const fromEl = document.getElementById('treasuryFrom');
-  const toEl = document.getElementById('treasuryTo');
-  if (fromEl) fromEl.value = STATE.from || '';
-  if (toEl) toEl.value = STATE.to || '';
-
-  // Sync search input value + placeholder (ISSUE-1 FIX)
+/**
+ * Shared submission handler for the Search button and Enter key.
+ */
+async function _submitGeneralSearch() {
   const searchEl = document.getElementById('treasurySearch');
-  if (searchEl) searchEl.value = STATE.search[STATE.tab] || '';
-  const typeSearchEl = document.getElementById('treasuryTypeSearch');
-  if (typeSearchEl) typeSearchEl.value = STATE.typeSearch[STATE.tab] || '';
-  _syncSearchPlaceholder();
+  if (searchEl) {
+    STATE.draftSearch = searchEl.value;
+  }
+  const nextQ = String(STATE.draftSearch || '').trim();
+  await _refreshPage({}, { ...STATE.applied, q: nextQ });
+}
+
+function _openLoadMoreConfirm() {
+  if (!STATE.hasLoaded || !STATE.hasMore || _isLoadMoreActive()) return;
+  _loadMoreConfirmGen = _refreshGen;
+  _openModal('تأكيد التحميل', `
+    <p class="text-sm" style="margin:0 0 8px;">هل تريد تحميل 100 حركة إضافية؟</p>
+    <div class="flex gap-2 justify-end mt-2">
+      <button type="button" data-action="treasury-load-more-cancel" class="btn btn-secondary btn-sm">إلغاء</button>
+      <button type="button" data-action="treasury-load-more-confirm" class="btn btn-primary btn-sm">تأكيد</button>
+    </div>
+  `);
+}
+
+async function _loadMoreEntries(confirmBtn = null) {
+  // Reject obsolete confirmations that no longer match the active search generation
+  if (_loadMoreConfirmGen !== _refreshGen) {
+    _closeLoadMoreModalIfOpen();
+    return;
+  }
+  if (_isLoadMoreActive() || !STATE.hasLoaded || !STATE.hasMore) return;
+
+  const gen = _refreshGen;
+  _loadMoreGen = gen;
+  const reqQuery = { ...STATE.applied };
+  const reqOffset = STATE.offset;
+  if (confirmBtn) {
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = 'جاري التحميل...';
+  }
+  _updateLoadMoreUI();
+  _setSearchStatus('جاري تحميل 100 حركة إضافية...');
+
+  try {
+    const res = await TreasuryRepository.search(_buildSearchQuery(reqQuery, reqOffset));
+    if (gen !== _refreshGen) return;
+
+    if (!res?.success) {
+      _setSearchStatus(res?.message || 'تعذر تحميل الحركات الإضافية — يمكنك المحاولة مرة أخرى', 'error');
+      return;
+    }
+
+    const meta = res.meta || {};
+    const rows = (Array.isArray(res.data) ? res.data : []).map(Money.decimalizeRecord);
+    const seen = new Set(STATE.entries.map(r => String(r.id)));
+    const newUniqueRows = [];
+    for (const row of rows) {
+      const key = String(row.id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      newUniqueRows.push(row);
+    }
+
+    STATE.entries.push(...newUniqueRows);
+    const returnedCount = meta.returned !== undefined ? Number(meta.returned) : rows.length;
+    STATE.offset = (meta.offset !== undefined ? Number(meta.offset) : reqOffset) + returnedCount;
+    STATE.total = meta.total !== undefined ? Number(meta.total) : STATE.total;
+    STATE.hasMore = Boolean(meta.has_more);
+
+    // Do NOT alter STATE.summary: it already represents the full filtered dataset.
+    _appendEntries(newUniqueRows);
+    _setSearchStatus(_formatLoadedStatus());
+  } catch (err) {
+    if (gen !== _refreshGen) return;
+    _setSearchStatus(err?.message || 'تعذر تحميل الحركات الإضافية — يمكنك المحاولة مرة أخرى', 'error');
+  } finally {
+    // Only the active generation may clear _loadMoreGen or touch UI/modal state.
+    if (_loadMoreGen === gen) {
+      _loadMoreGen = 0;
+    }
+    if (gen === _refreshGen) {
+      if (confirmBtn) {
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = 'تأكيد';
+      }
+      _closeLoadMoreModalIfOpen();
+      _updateLoadMoreUI();
+    }
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1656,6 +1873,7 @@ function attachTreasuryListeners() {
 
     // Modal close
     if (e.target.closest('[data-action="treasury-modal-close"]')) {
+      _loadMoreConfirmGen = null;
       _closeModal();
       return;
     }
@@ -1663,32 +1881,30 @@ function attachTreasuryListeners() {
     // Tabs
     const tabBtn = e.target.closest('[data-action="treasury-tab"]');
     if (tabBtn) {
-      STATE.tab = tabBtn.dataset.tab || TREASURY_TAB.ALL;
-      await _refreshPage();
+      const nextTab = tabBtn.dataset.tab || TREASURY_TAB.ALL;
+      await _refreshPage({}, { ...STATE.applied, tab: nextTab });
       return;
     }
 
     // Date range
     const rangeBtn = e.target.closest('[data-action="treasury-range"]');
     if (rangeBtn) {
-      _setQuickRange(Number(rangeBtn.dataset.days) || 30);
-      await _refreshPage();
+      const range = _computeQuickRange(Number(rangeBtn.dataset.days) || 30);
+      await _refreshPage({}, { ...STATE.applied, from: range.from, to: range.to });
       return;
     }
 
     // Apply filter
     if (e.target.closest('[data-action="treasury-apply-filter"]')) {
-      STATE.from = document.getElementById('treasuryFrom')?.value || '';
-      STATE.to = document.getElementById('treasuryTo')?.value || '';
-      await _refreshPage();
+      const nextFrom = document.getElementById('treasuryFrom')?.value || '';
+      const nextTo = document.getElementById('treasuryTo')?.value || '';
+      await _refreshPage({}, { ...STATE.applied, from: nextFrom, to: nextTo });
       return;
     }
 
     // Clear filter
     if (e.target.closest('[data-action="treasury-clear-filter"]')) {
-      STATE.from = '';
-      STATE.to = '';
-      await _refreshPage();
+      await _refreshPage({}, { ...STATE.applied, from: '', to: '' });
       return;
     }
 
@@ -1771,15 +1987,38 @@ function attachTreasuryListeners() {
       return;
     }
 
+    // Search button (explicit general text submission)
+    if (e.target.closest('[data-action="treasury-search-submit"]')) {
+      await _submitGeneralSearch();
+      return;
+    }
+
+    // Load More button -> confirmation modal
+    if (e.target.closest('[data-action="treasury-load-more"]')) {
+      _openLoadMoreConfirm();
+      return;
+    }
+
+    // Load More confirmation actions
+    if (e.target.closest('[data-action="treasury-load-more-cancel"]')) {
+      if (!_isLoadMoreActive()) _closeLoadMoreModalIfOpen();
+      return;
+    }
+    const loadMoreConfirmBtn = e.target.closest('[data-action="treasury-load-more-confirm"]');
+    if (loadMoreConfirmBtn) {
+      await _loadMoreEntries(loadMoreConfirmBtn);
+      return;
+    }
+
     // Print tab
     if (e.target.closest('[data-action="treasury-print-tab"]')) {
-      _printTreasuryTab();
+      await _printTreasuryTab();
       return;
     }
   });
 
-  // Expense type radio toggle
-  document.addEventListener('change', (e) => {
+  // Expense type radio toggle + fixed movement-type filter dropdown
+  document.addEventListener('change', async (e) => {
     // Only process if change is inside treasuryPage or treasuryModal
     const treasuryRoot = e.target.closest('#treasuryPage') || e.target.closest('#treasuryModal');
     if (!treasuryRoot) return;
@@ -1788,23 +2027,23 @@ function attachTreasuryListeners() {
       const isSalary = e.target.value === EFFECTS.SALARY;
       document.getElementById('tExpenseDescWrap')?.classList.toggle('hidden', isSalary);
       document.getElementById('tExpenseEmpWrap')?.classList.toggle('hidden', !isSalary);
+      return;
+    }
+
+    if (e.target.id === 'treasuryTypeFilter' || e.target.dataset?.filter === 'treasury-type-filter') {
+      const nextEffect = e.target.value || '';
+      await _refreshPage({}, { ...STATE.applied, effect: nextEffect });
+      return;
     }
   });
 
-  // Search input - scoped strictly to treasury page
+  // General search input — draft only (NO HTTP request on typing)
   document.addEventListener('input', (e) => {
     const treasuryRoot = e.target.closest('#treasuryPage') || e.target.closest('#treasuryModal');
     if (!treasuryRoot) return;
 
     if (e.target.id === 'treasurySearch') {
-      STATE.search[STATE.tab] = e.target.value;
-      _refreshPage();
-      return;
-    }
-
-    if (e.target.id === 'treasuryTypeSearch' || e.target.dataset?.filter === 'treasury-type-search') {
-      STATE.typeSearch[STATE.tab] = e.target.value;
-      _refreshPage();
+      STATE.draftSearch = e.target.value;
       return;
     }
 
@@ -1814,6 +2053,16 @@ function attachTreasuryListeners() {
       if (disambigWrap) disambigWrap.classList.add('hidden');
       if (disambigSelect) disambigSelect.innerHTML = '';
     }
+  });
+
+  // Enter key in general search input performs the exact same action as clicking Search
+  document.addEventListener('keydown', async (e) => {
+    if (e.key !== 'Enter') return;
+    if (e.target?.id !== 'treasurySearch') return;
+    const treasuryRoot = e.target.closest('#treasuryPage');
+    if (!treasuryRoot) return;
+    e.preventDefault();
+    await _submitGeneralSearch();
   });
 
   // Listen for external changes
