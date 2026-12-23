@@ -733,11 +733,44 @@ const STATE = {
 // ── Async generation counter (ISSUE-6 FIX) ──
 let _refreshGen = 0;
 
-// ── Generation-scoped Load More & Print concurrency guards ──
+// ── Generation-scoped Load More, Print, Clear, & refresh lifecycle state ──
 let _loadMoreGen = 0;          // Non-zero when a Load More request is active for that _refreshGen
 let _loadMoreConfirmGen = null;// _refreshGen owning the currently open Load More confirmation modal
 let _isPrintingTreasury = false;
 let _isClearingSearch = false;
+let _dataChangeVersion = 0;    // Monotonic version incremented on each relevant external domain change
+let _freshForVersion = -1;     // Highest _dataChangeVersion satisfied by a committed successful refresh
+let _activeRefresh = null;     // { gen, startVersion } of the current owning refresh request, or null
+let _eventRefreshScheduled = false;
+let _eventRefreshPassiveOnly = true;
+
+function _needsRefresh() {
+  return _freshForVersion < _dataChangeVersion;
+}
+
+function _isTreasuryVisible() {
+  const page = document.getElementById('treasuryPage');
+  return Boolean(page && !page.classList.contains('hidden'));
+}
+
+function _handleDomainChange(event) {
+  _dataChangeVersion++;
+  if (!_isTreasuryVisible()) return;
+  const options = event?.detail?.passive === true ? { passive: true } : {};
+  if (!options.passive) {
+    _eventRefreshPassiveOnly = false;
+  }
+  if (_eventRefreshScheduled) return;
+  _eventRefreshScheduled = true;
+  Promise.resolve().then(() => {
+    _eventRefreshScheduled = false;
+    const refreshOptions = _eventRefreshPassiveOnly ? { passive: true } : {};
+    _eventRefreshPassiveOnly = true;
+    if (!_isTreasuryVisible() || !_needsRefresh()) return;
+    if (_activeRefresh && _activeRefresh.startVersion >= _dataChangeVersion) return;
+    _refreshPage(refreshOptions);
+  });
+}
 
 function _isLoadMoreActive() {
   return _loadMoreGen !== 0 && _loadMoreGen === _refreshGen;
@@ -1625,70 +1658,84 @@ function _formatLoadedStatus() {
  */
 async function _refreshPage(options = {}, nextQuery = null) {
   const gen = ++_refreshGen;
+  const startVersion = _dataChangeVersion;
+  _activeRefresh = { gen, startVersion };
   _loadMoreGen = 0; // Supersede any prior generation's Load More loading state
   _closeLoadMoreModalIfOpen();
 
-  const targetQuery = {
-    ...STATE.applied,
-    ...(nextQuery || {}),
-  };
-
-  _setSearchStatus('جاري تحميل الحركات...');
-
-  const loadMoreBtn = document.getElementById('treasuryLoadMoreBtn');
-  if (loadMoreBtn) loadMoreBtn.disabled = true;
-
-  let res;
   try {
-    res = await TreasuryRepository.search(_buildSearchQuery(targetQuery, 0), options);
-  } catch (err) {
+    const targetQuery = {
+      ...STATE.applied,
+      ...(nextQuery || {}),
+    };
+
+    _setSearchStatus('جاري تحميل الحركات...');
+
+    const loadMoreBtn = document.getElementById('treasuryLoadMoreBtn');
+    if (loadMoreBtn) loadMoreBtn.disabled = true;
+
+    let res;
+    try {
+      res = await TreasuryRepository.search(_buildSearchQuery(targetQuery, 0), options);
+    } catch (err) {
+      if (gen !== _refreshGen) return;
+      if (startVersion < _dataChangeVersion) return;
+      _renderTabs();
+      _syncSearchControls();
+      _updateLoadMoreUI();
+      _setSearchStatus(err?.message || 'تعذر تحميل حركات الخزنة', 'error');
+      return;
+    }
+
+    // Stale check: discard if a newer search started or a domain change invalidated this request
     if (gen !== _refreshGen) return;
+    if (startVersion < _dataChangeVersion) return;
+
+    if (!res?.success) {
+      _renderTabs();
+      _syncSearchControls();
+      _updateLoadMoreUI();
+      _setSearchStatus(res?.message || 'تعذر تحميل حركات الخزنة', 'error');
+      return;
+    }
+
+    const meta = res.meta || {};
+    const rows = (Array.isArray(res.data) ? res.data : []).map(Money.decimalizeRecord);
+
+    // Deduplicate defensively even within the first batch
+    const seen = new Set();
+    const uniqueRows = [];
+    for (const row of rows) {
+      const key = String(row.id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      uniqueRows.push(row);
+    }
+
+    // Commit applied query + results atomically on success only
+    STATE.applied = targetQuery;
+    STATE.entries = uniqueRows;
+    STATE.summary = _decimalizeSummary(meta.summary);
+    STATE.total = Number(meta.total) || 0;
+    STATE.offset = (Number(meta.offset) || 0) + (meta.returned !== undefined ? Number(meta.returned) : rows.length);
+    STATE.hasMore = Boolean(meta.has_more);
+    STATE.hasLoaded = true;
+    _freshForVersion = startVersion;
+
+    _renderSummary(STATE.summary);
+    _renderEntries(STATE.entries);
     _renderTabs();
     _syncSearchControls();
     _updateLoadMoreUI();
-    _setSearchStatus(err?.message || 'تعذر تحميل حركات الخزنة', 'error');
-    return;
+    _setSearchStatus(_formatLoadedStatus());
+  } finally {
+    if (_activeRefresh?.gen === gen) {
+      _activeRefresh = null;
+      if (startVersion < _dataChangeVersion && _needsRefresh() && _isTreasuryVisible()) {
+        _refreshPage();
+      }
+    }
   }
-
-  // Stale check: discard if a newer search started while this request was in flight
-  if (gen !== _refreshGen) return;
-
-  if (!res?.success) {
-    _renderTabs();
-    _syncSearchControls();
-    _updateLoadMoreUI();
-    _setSearchStatus(res?.message || 'تعذر تحميل حركات الخزنة', 'error');
-    return;
-  }
-
-  const meta = res.meta || {};
-  const rows = (Array.isArray(res.data) ? res.data : []).map(Money.decimalizeRecord);
-
-  // Deduplicate defensively even within the first batch
-  const seen = new Set();
-  const uniqueRows = [];
-  for (const row of rows) {
-    const key = String(row.id);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    uniqueRows.push(row);
-  }
-
-  // Commit applied query + results atomically on success only
-  STATE.applied = targetQuery;
-  STATE.entries = uniqueRows;
-  STATE.summary = _decimalizeSummary(meta.summary);
-  STATE.total = Number(meta.total) || 0;
-  STATE.offset = (Number(meta.offset) || 0) + (meta.returned !== undefined ? Number(meta.returned) : rows.length);
-  STATE.hasMore = Boolean(meta.has_more);
-  STATE.hasLoaded = true;
-
-  _renderSummary(STATE.summary);
-  _renderEntries(STATE.entries);
-  _renderTabs();
-  _syncSearchControls();
-  _updateLoadMoreUI();
-  _setSearchStatus(_formatLoadedStatus());
 }
 
 /**
@@ -2106,18 +2153,10 @@ function attachTreasuryListeners() {
   // This prevents double DB queries when the treasury page itself triggers the event.
   window.addEventListener(DOMAIN_EVENT.TREASURY_CHANGED, (event) => {
     if (_suppressEventRefresh) return;
-    const page = document.getElementById('treasuryPage');
-    if (page && !page.classList.contains('hidden')) {
-      const options = event?.detail?.passive === true ? { passive: true } : {};
-      _refreshPage(options);
-    }
+    _handleDomainChange(event);
   });
   window.addEventListener(DOMAIN_EVENT.RECEIPTS_CHANGED, (event) => {
-    const page = document.getElementById('treasuryPage');
-    if (page && !page.classList.contains('hidden')) {
-      const options = event?.detail?.passive === true ? { passive: true } : {};
-      _refreshPage(options);
-    }
+    _handleDomainChange(event);
   });
 }
 
@@ -2129,7 +2168,9 @@ function initTreasuryPage() {
   _injectStyles();
   _renderShell();
   attachTreasuryListeners();
-  _refreshPage();
+  if (_needsRefresh() && !_activeRefresh) {
+    _refreshPage();
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

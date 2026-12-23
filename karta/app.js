@@ -204,7 +204,6 @@ async function boot() {
     initOfficesPage();
     attachOwnersPageListeners();
     attachOfficesPageListeners();
-    initTreasuryPage();
     initTermsPage();
     const lastPage = _readLastPage();
     const ctx = _readLastPageContext();
