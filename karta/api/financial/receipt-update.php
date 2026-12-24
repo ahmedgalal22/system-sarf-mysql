@@ -45,11 +45,33 @@ try {
         $result = $receiptRepo->updateReceipt($receiptId, $patch, $username, $body['updated_at'] ?? null);
         if ($result['code'] !== ReceiptRepository::RESULT_OK) {
             $db->rollBack();
-            mapResult($result['code'], $result['data']);
+            mapResult($result['code'], $result['data'], $result['message'] ?? '');
         }
 
         $existing = $result['previous'] ?? $result['data'];
         $updated = $result['data'];
+
+        // Notes-only patch (derived strictly from validated server-side $patch keys):
+        // updateReceipt() already persisted `notes` under FOR UPDATE lock; skip all
+        // financial reconciliation, reversal, office-deduction, and hamola sync steps.
+        $isNotesOnlyPatch = array_keys($patch) === ['notes'];
+        if ($isNotesOnlyPatch) {
+            $hasLedgerOps = !empty($body['ledger_ops']) && is_array($body['ledger_ops']);
+            $hasTreasuryOps = !empty($body['treasury_ops']) && is_array($body['treasury_ops']);
+            if ($hasLedgerOps || $hasTreasuryOps) {
+                throw new InvalidArgumentException('لا يمكن تمرير عمليات مالية مع تحديث الملاحظات فقط');
+            }
+            bumpVersions($db, ['receipts']);
+            $db->commit();
+            decodeRowsField($updated);
+            jsonSuccess([
+                'receipt'       => $updated,
+                'ledger'        => [],
+                'office_ledger' => [],
+                'treasury'      => [],
+                'synced_hamola' => [],
+            ]);
+        }
 
         // 2. Reconcile status-linked movements (row disbursements and receipt-level payment)
         $reconcileRes = $receiptRepo->reconcileStatusMovementsOnReceiptUpdate(
@@ -150,11 +172,14 @@ try {
             'synced_hamola' => $syncedHamola,
         ]);
 
-    } catch (Exception $e) { if ($db->inTransaction()) $db->rollBack(); throw $e; }
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        throw $e;
+    }
 } catch (InvalidArgumentException $e) {
     error_log('[FINANCIAL RECEIPT-UPDATE] ' . $e->getMessage());
     jsonError($e->getMessage(), 400);
-} catch (Exception $e) {
+} catch (Throwable $e) {
     error_log('[FINANCIAL RECEIPT-UPDATE] ' . $e->getMessage());
-    jsonError($e->getMessage(), 500);
+    jsonError('خطأ في الخادم', 500);
 }

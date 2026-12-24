@@ -349,7 +349,21 @@ class ReceiptRepository {
                         throw new InvalidArgumentException('لا يمكن تغيير حالة صرف الصف من خلال تعديل الإيصال؛ يجب استخدام عملية تغيير حالة الصرف');
                     }
                 }
+                if ($savedStatus === 'unpaid') {
+                    foreach (['payout_status', 'status', 'rowPayment'] as $aliasKey) {
+                        if (isset($row[$aliasKey]) && $row[$aliasKey] !== null && $row[$aliasKey] !== ''
+                            && self::validateRowDisbursementStatus($row[$aliasKey]) === 'paid'
+                        ) {
+                            throw new InvalidArgumentException('لا يمكن تغيير حالة صرف الصف من خلال تعديل الإيصال؛ يجب استخدام عملية تغيير حالة الصرف');
+                        }
+                    }
+                }
                 $effectiveStatus = $savedStatus;
+
+                // Preserve existing server-side disbursement timestamp across edits of other rows.
+                if (isset($oldRow['status_updated_at']) && $oldRow['status_updated_at'] !== null && $oldRow['status_updated_at'] !== '') {
+                    $row['status_updated_at'] = $oldRow['status_updated_at'];
+                }
 
                 $oldOfficeKey = mb_strtolower(preg_replace('/\s+/u', ' ', trim((string)($oldRow['office'] ?? ''))), 'UTF-8');
                 $newOfficeKey = mb_strtolower(preg_replace('/\s+/u', ' ', trim((string)($row['office'] ?? ''))), 'UTF-8');
@@ -363,7 +377,7 @@ class ReceiptRepository {
                     }
                 }
             } else {
-                $submittedRawStatus = $row['disbursement_status'] ?? $row['row_status'] ?? $row['payout_status'] ?? $row['status'] ?? null;
+                $submittedRawStatus = $row['disbursement_status'] ?? $row['row_status'] ?? $row['payout_status'] ?? $row['status'] ?? $row['rowPayment'] ?? null;
                 if ($submittedRawStatus !== null && self::validateRowDisbursementStatus($submittedRawStatus) === 'paid') {
                     throw new InvalidArgumentException('لا يمكن إضافة صف جديد بحالة تم صرفه مباشرة؛ يجب استخدام عملية تغيير حالة الصرف');
                 }
@@ -450,10 +464,248 @@ class ReceiptRepository {
         $receipt['rows'] = self::normalizeReceiptRows($receipt['rows'] ?? [], $receipt['id'] ?? '');
     }
 
-    private PDO $db;
+    /**
+     * Normalize a business text field for protected disbursed-row comparison.
+     * Collapses repeated internal whitespace and treats null / empty as ''.
+     */
+    private static function normalizeRowText($value): string {
+        if ($value === null) return '';
+        if (is_bool($value)) return $value ? '1' : '0';
+        return preg_replace('/\s+/u', ' ', trim((string)$value)) ?? '';
+    }
 
-    public function __construct(PDO $db) {
+    /**
+     * Normalize a case-insensitive key (e.g. office name) for protected-row comparison.
+     */
+    private static function normalizeRowKey($value): string {
+        return mb_strtolower(self::normalizeRowText($value), 'UTF-8');
+    }
+
+    /**
+     * Normalize a numeric/monetary row field to a canonical decimal string
+     * (up to 6 decimals, trailing zeros stripped) so null, '', 0, '0', and '0.00'
+     * are equivalent, while preserving meaningful precision (e.g. 30.125 vs 30.12).
+     * Non-numeric values return a sentinel string so invalid input never matches 0.
+     */
+    private static function normalizeRowDecimal($value): string {
+        if ($value === null) return '0';
+        if (is_string($value)) {
+            $trimmed = trim($value);
+            if ($trimmed === '') return '0';
+            if (!is_numeric($trimmed)) {
+                return '__INVALID__:' . $trimmed;
+            }
+            $num = (float)$trimmed;
+        } elseif (is_int($value) || is_float($value)) {
+            $num = (float)$value;
+        } else {
+            return '__INVALID__:' . json_encode($value);
+        }
+        if (!is_finite($num)) {
+            return '__INVALID__:' . (string)$value;
+        }
+        $formatted = number_format(round($num, 6), 6, '.', '');
+        $trimmedNum = rtrim(rtrim($formatted, '0'), '.');
+        if ($trimmedNum === '' || $trimmedNum === '-0') {
+            return '0';
+        }
+        return $trimmedNum;
+    }
+
+    /**
+     * Extract an explicit positive integer office_id from a row, or null when absent/empty.
+     */
+    private static function extractRawOfficeId(array $row): ?int {
+        if (!array_key_exists('office_id', $row) || $row['office_id'] === null || $row['office_id'] === '') {
+            return null;
+        }
+        if (is_int($row['office_id']) && $row['office_id'] > 0) {
+            return $row['office_id'];
+        }
+        if ((is_string($row['office_id']) || is_numeric($row['office_id']))
+            && preg_match('/^[1-9]\d*$/', trim((string)$row['office_id'])) === 1
+        ) {
+            return (int)trim((string)$row['office_id']);
+        }
+        return -1; // invalid non-empty office_id sentinel so mutations are rejected
+    }
+
+    /**
+     * Extract the deliberate list of protected business/financial fields for a data row.
+     *
+     * Protected fields (any change on a disbursed row rejects the entire receipt update):
+     *   - kartano, date, data (driver input), notes
+     *   - vehicle_plate (car alias), vehicle_id (always strictly immutable on disbursed rows, including NULL/empty)
+     *   - owner_id
+     *   - office (normalized name key; office_id also checked explicitly and via resolution)
+     *   - loading, taktik, type
+     *   - weight, deficit (kg), noloon, ohda, officeAmount (office_amount alias), add, sarf
+     *   - net_cents, sarf_cents, total_cents (via VehicleLedgerRepository::calculateRowNetAndSarfCents)
+     *
+     * Intentionally ignored non-business/status/metadata fields:
+     *   - disbursement_status, row_status, payout_status, status, rowPayment, status_updated_at
+     *   - row_order, receipt_id, is_auto, isAuto, row_type, _rowId, id
+     *   - driver_name (auto-filled fallback from vehicle.driver_name in collectReceiptRows)
+     *   - owner_name (display snapshot derived from owner_id)
+     *   - bolsa (removed legacy UI field forced to null on save; unused in calculations)
+     *   - raw formatted `net` string (effective monetary value compared via net_cents)
+     */
+    private static function extractProtectedRowFields(array $row): array {
+        $calc = VehicleLedgerRepository::calculateRowNetAndSarfCents($row);
+        return [
+            'kartano'       => self::normalizeRowText($row['kartano'] ?? null),
+            'date'          => self::normalizeRowText($row['date'] ?? null),
+            'data'          => self::normalizeRowText($row['data'] ?? null),
+            'vehicle_plate' => self::normalizeRowText($row['vehicle_plate'] ?? ($row['car'] ?? null)),
+            'vehicle_id'    => self::normalizeRowText($row['vehicle_id'] ?? null),
+            'owner_id'      => self::normalizeRowText($row['owner_id'] ?? null),
+            'office'        => self::normalizeRowKey($row['office'] ?? null),
+            'loading'       => self::normalizeRowText($row['loading'] ?? null),
+            'taktik'        => self::normalizeRowText($row['taktik'] ?? null),
+            'type'          => self::normalizeRowText($row['type'] ?? null),
+            'notes'         => self::normalizeRowText($row['notes'] ?? null),
+            'weight'        => self::normalizeRowDecimal($row['weight'] ?? null),
+            'deficit'       => self::normalizeRowDecimal($row['deficit'] ?? null),
+            'noloon'        => self::normalizeRowDecimal($row['noloon'] ?? null),
+            'ohda'          => self::normalizeRowDecimal($row['ohda'] ?? null),
+            'officeAmount'  => self::normalizeRowDecimal($row['officeAmount'] ?? ($row['office_amount'] ?? null)),
+            'add'           => self::normalizeRowDecimal($row['add'] ?? null),
+            'sarf'          => self::normalizeRowDecimal($row['sarf'] ?? null),
+            'net_cents'     => (string)$calc['net_cents'],
+            'sarf_cents'    => (string)$calc['sarf_cents'],
+            'total_cents'   => (string)$calc['total_cents'],
+        ];
+    }
+
+    /**
+     * Check whether a submitted row list deletes or modifies any already-disbursed row.
+     * Matches rows strictly by stable row_id (never array position).
+     * Never trusts submitted status aliases; reads status strictly from $existingRows.
+     *
+     * @return array{reason:string, row_id:string, kartano:string, fields:array, message:string}|null
+     */
+    public static function findDisbursedRowEditViolation(
+        array $existingRows,
+        array $submittedRows,
+        int $receiptId,
+        array $allOffices = []
+    ): ?array {
+        $oldNormalized = self::normalizeReceiptRows($existingRows, $receiptId);
+        $disbursedById = [];
+        foreach ($oldNormalized as $idx => $oldRow) {
+            if (!is_array($oldRow) || ($oldRow['_type'] ?? '') === 'separator') continue;
+            if (self::getRowDisbursementStatus($oldRow) !== 'paid') continue;
+            $oid = self::getStableRowId($oldRow, $receiptId, $idx);
+            $disbursedById[$oid] = $oldRow;
+        }
+
+        if (empty($disbursedById)) {
+            return null;
+        }
+
+        $submittedById = [];
+        foreach (array_values($submittedRows) as $row) {
+            if (!is_array($row) || ($row['_type'] ?? '') === 'separator') continue;
+            $sid = self::extractExplicitRowId($row);
+            if ($sid !== null) {
+                $submittedById[$sid] = $row;
+            }
+        }
+
+        foreach ($disbursedById as $rowId => $oldRow) {
+            $kartano = self::normalizeRowText($oldRow['kartano'] ?? null);
+            $label = $kartano !== '' ? "الصف رقم الكارتة ({$kartano})" : "الصف المصروف";
+
+            if (!isset($submittedById[$rowId])) {
+                return [
+                    'reason'  => 'deleted',
+                    'row_id'  => $rowId,
+                    'kartano' => $kartano,
+                    'fields'  => ['_deleted'],
+                    'message' => "لا يمكن حذف {$label} لأنه تم صرفه بالفعل؛ يجب إعادته أولاً إلى حالة لم يتم صرفه",
+                ];
+            }
+
+            $newRow = $submittedById[$rowId];
+            $oldFields = self::extractProtectedRowFields($oldRow);
+            $newFields = self::extractProtectedRowFields($newRow);
+            $changed = [];
+
+            foreach ($oldFields as $field => $oldVal) {
+                $newVal = $newFields[$field];
+                if ($oldVal !== $newVal) {
+                    $changed[] = $field;
+                }
+            }
+
+            // Explicit office_id check (before attachOfficeIdsToRows could overwrite a forged ID).
+            // Reject any non-null submitted office_id that does not match original (including NULL -> value).
+            $oldOfficeId = self::extractRawOfficeId($oldRow);
+            $rawNewOfficeId = self::extractRawOfficeId($newRow);
+            if ($rawNewOfficeId === -1) {
+                $changed[] = 'office_id';
+            } elseif ($rawNewOfficeId !== null && ($oldOfficeId === null || $rawNewOfficeId !== $oldOfficeId)) {
+                $changed[] = 'office_id';
+            }
+
+            // Resolved office identity check against active offices table
+            if (!empty($allOffices)) {
+                $resolvedOldOffice = VehicleLedgerRepository::resolveOfficeForRow($oldRow, $allOffices);
+                $candidateNewRow = $newRow;
+                if ($rawNewOfficeId === null && $oldOfficeId !== null
+                    && $oldFields['office'] !== '' && $oldFields['office'] === $newFields['office']
+                ) {
+                    $candidateNewRow['office_id'] = $oldOfficeId;
+                }
+                $resolvedNewOffice = VehicleLedgerRepository::resolveOfficeForRow($candidateNewRow, $allOffices);
+                $resolvedOldId = $resolvedOldOffice ? (int)($resolvedOldOffice['id'] ?? 0) : null;
+                $resolvedNewId = $resolvedNewOffice ? (int)($resolvedNewOffice['id'] ?? 0) : null;
+                if ($resolvedOldId !== $resolvedNewId) {
+                    $changed[] = 'office_id';
+                }
+            }
+
+            if (!empty($changed)) {
+                $changed = array_values(array_unique($changed));
+                return [
+                    'reason'  => 'modified',
+                    'row_id'  => $rowId,
+                    'kartano' => $kartano,
+                    'fields'  => $changed,
+                    'message' => "لا يمكن تعديل {$label} لأنه تم صرفه بالفعل؛ يجب إعادته أولاً إلى حالة لم يتم صرفه",
+                ];
+            }
+        }
+
+        return null;
+    }
+
+    private PDO $db;
+    /** @var Closure|null */
+    private ?Closure $clock;
+
+    public function __construct(PDO $db, ?callable $clock = null) {
         $this->db = $db;
+        $this->clock = $clock !== null ? Closure::fromCallable($clock) : null;
+    }
+
+    /**
+     * Current execution instant in Africa/Cairo timezone.
+     * Supports optional deterministic clock injection for tests.
+     */
+    private function nowCairo(): DateTimeImmutable {
+        $tz = new DateTimeZone('Africa/Cairo');
+        if ($this->clock !== null) {
+            $val = ($this->clock)();
+            if ($val instanceof DateTimeImmutable) {
+                return $val->setTimezone($tz);
+            }
+            if ($val instanceof DateTimeInterface) {
+                return DateTimeImmutable::createFromInterface($val)->setTimezone($tz);
+            }
+            return new DateTimeImmutable((string)$val, $tz);
+        }
+        return new DateTimeImmutable('now', $tz);
     }
 
     // ── READ ──────────────────────────────────────────────────────────────
@@ -1177,6 +1429,27 @@ class ReceiptRepository {
             'rows', 'notes', 'shipping_number',
         ];
 
+        // Paid-receipt editing guard: block any non-notes edit while receipt payment_status === 'paid'.
+        // Notes-only updates (e.g. PUT /api/entities/receipts/update.php) remain allowed.
+        $hasNonNotesField = false;
+        foreach ($allowed as $field) {
+            if ($field !== 'notes' && array_key_exists($field, $patch)) {
+                $hasNonNotesField = true;
+                break;
+            }
+        }
+        if ($savedPaymentStatus === 'paid' && $hasNonNotesField) {
+            return [
+                'code'    => self::RESULT_CONFLICT,
+                'data'    => $this->findById($id),
+                'message' => 'لا يمكن تعديل إيصال تم دفعه؛ يجب إعادته أولاً إلى حالة لم يتم دفعه من خلال إجراء تغيير حالة الدفع المعتمد',
+            ];
+        }
+
+        $existingRows = is_string($current['rows'] ?? null)
+            ? (json_decode($current['rows'], true) ?: [])
+            : (is_array($current['rows'] ?? null) ? $current['rows'] : []);
+
         $fields = [];
         $params = [':id' => $id, ':updated_by' => $username];
 
@@ -1184,7 +1457,32 @@ class ReceiptRepository {
             if (array_key_exists($field, $patch)) {
                 $value = $patch[$field];
                 if ($field === 'rows') {
-                    $normalizedRows = self::prepareRowsForUpdate($value, is_string($current['rows'] ?? null) ? (json_decode($current['rows'], true) ?: []) : ($current['rows'] ?? []), $id);
+                    $rawSubmittedRows = is_string($value)
+                        ? (json_decode($value, true) ?: [])
+                        : (is_array($value) ? $value : []);
+
+                    // Load active offices for authoritative office-identity comparison
+                    $allOffices = [];
+                    if ($username !== '') {
+                        $officeStmt = $this->db->prepare('SELECT id, name FROM offices WHERE username = :u AND deleted_at IS NULL');
+                        $officeStmt->execute([':u' => $username]);
+                        $allOffices = $officeStmt->fetchAll() ?: [];
+                    }
+
+                    // Validate status immutability & duplicate/forged row IDs first.
+                    $normalizedRows = self::prepareRowsForUpdate($rawSubmittedRows, $existingRows, $id);
+
+                    // Enforce independent row-level disbursement edit/delete protection BEFORE any DB write.
+                    // Check raw submitted rows (before attachOfficeIdsToRows could overwrite a forged office_id).
+                    $violation = self::findDisbursedRowEditViolation($existingRows, $rawSubmittedRows, $id, $allOffices);
+                    if ($violation !== null) {
+                        return [
+                            'code'    => self::RESULT_CONFLICT,
+                            'data'    => $this->findById($id),
+                            'message' => $violation['message'],
+                        ];
+                    }
+
                     $normalizedRows = $this->attachOfficeIdsToRows($normalizedRows, $username);
                     $value = json_encode($normalizedRows, JSON_UNESCAPED_UNICODE);
                 }
@@ -1638,9 +1936,9 @@ class ReceiptRepository {
             ];
         }
 
-        $now = (new DateTime('now', new DateTimeZone('Africa/Cairo')))->format('Y-m-d H:i:s.v');
-        $today = (new DateTime('now', new DateTimeZone('Africa/Cairo')))->format('Y-m-d');
-        $effectiveDate = !empty($current['receipt_date']) ? $current['receipt_date'] : $today;
+        $nowDt = $this->nowCairo();
+        $now = $nowDt->format('Y-m-d H:i:s.v');
+        $today = $nowDt->format('Y-m-d');
         $createdTreasury = null;
         $createdLedger = null;
 
@@ -1663,7 +1961,7 @@ class ReceiptRepository {
                     'client_type'    => 'office',
                     'client_name'    => $officeName,
                     'receipt_number' => strval($current['receipt_number'] ?? $receiptId),
-                    'date'           => $effectiveDate,
+                    'date'           => $today,
                     'applied_at'     => $now,
                     'description'    => $desc,
                     'note'           => $desc,
@@ -1683,7 +1981,7 @@ class ReceiptRepository {
                     'reference_type'     => self::REF_TYPE_ROW_DISBURSEMENT,
                     'reference_id'       => $rowRefId,
                     'receipt_number'     => strval($current['receipt_number'] ?? $receiptId),
-                    'date'               => $effectiveDate,
+                    'date'               => $today,
                     'applied_at'         => $now,
                     'note'               => self::officeRowCreditNote($current),
                     'is_reversed'        => 0,
@@ -1852,9 +2150,9 @@ class ReceiptRepository {
             ];
         }
 
-        $now = (new DateTime('now', new DateTimeZone('Africa/Cairo')))->format('Y-m-d H:i:s.v');
-        $today = (new DateTime('now', new DateTimeZone('Africa/Cairo')))->format('Y-m-d');
-        $effectiveDate = !empty($current['receipt_date']) ? $current['receipt_date'] : $today;
+        $nowDt = $this->nowCairo();
+        $now = $nowDt->format('Y-m-d H:i:s.v');
+        $today = $nowDt->format('Y-m-d');
         $createdTreasury = null;
         $createdLedger = null;
 
@@ -1883,7 +2181,7 @@ class ReceiptRepository {
                     'client_type'    => 'owner',
                     'client_name'    => $ownerName,
                     'receipt_number' => strval($current['receipt_number'] ?? $receiptId),
-                    'date'           => $effectiveDate,
+                    'date'           => $today,
                     'applied_at'     => $now,
                     'description'    => $exactDesc,
                     'note'           => $exactDesc,
@@ -1901,7 +2199,7 @@ class ReceiptRepository {
                     'reference_type' => self::REF_TYPE_RECEIPT_PAYMENT,
                     'reference_id'   => $receiptRefId,
                     'receipt_number' => strval($current['receipt_number'] ?? $receiptId),
-                    'date'           => $effectiveDate,
+                    'date'           => $today,
                     'applied_at'     => $now,
                     'note'           => $exactDesc,
                     'is_reversed'    => 0,
@@ -1955,9 +2253,10 @@ class ReceiptRepository {
      *
      * Rules:
      *   - Validates all existing paired movements before making changes.
-     *   - Reverses and recreates ONLY the movements whose row was deleted or whose
-     *     amount or stable office/owner identity changed.
-     *   - Leaves unchanged rows' movements untouched.
+     *   - Never reverses or recreates movements solely because `receipt_date` changed.
+     *   - Leaves unchanged rows' movements and historical dates/`applied_at` untouched.
+     *   - Uses the actual execution date (Africa/Cairo today) if a replacement movement
+     *     is created by a direct reconciliation call where amount/office/owner changed.
      *
      * @return array{code:string, message?:string}
      */
@@ -2012,11 +2311,9 @@ class ReceiptRepository {
         }
 
         $allOffices = $officeRepo->getAllByUsername($username);
-        $now = (new DateTime('now', new DateTimeZone('Africa/Cairo')))->format('Y-m-d H:i:s.v');
-        $today = (new DateTime('now', new DateTimeZone('Africa/Cairo')))->format('Y-m-d');
-        $effectiveDate = !empty($updatedReceipt['receipt_date'])
-            ? $updatedReceipt['receipt_date']
-            : (!empty($previousReceipt['receipt_date']) ? $previousReceipt['receipt_date'] : $today);
+        $nowDt = $this->nowCairo();
+        $now = $nowDt->format('Y-m-d H:i:s.v');
+        $today = $nowDt->format('Y-m-d');
         $receiptNumStr = strval($updatedReceipt['receipt_number'] ?? $previousReceipt['receipt_number'] ?? $receiptId);
 
         // 1. Reconcile row-level disbursement movements
@@ -2051,7 +2348,6 @@ class ReceiptRepository {
 
             $oldPostedCents = !empty($pairCheck['treasury']) ? intval($pairCheck['treasury'][0]['amount']) : 0;
             $oldPostedOfficeId = !empty($pairCheck['treasury']) ? strval($pairCheck['treasury'][0]['client_id'] ?? '') : $oldOfficeId;
-            $oldPostedDate = !empty($pairCheck['treasury']) ? strval($pairCheck['treasury'][0]['date'] ?? '') : '';
 
             // Row was deleted during edit -> reverse its disbursement pair
             if (!isset($newById[$rowId])) {
@@ -2065,7 +2361,8 @@ class ReceiptRepository {
                 continue;
             }
 
-            // Row still exists and is 'paid' -> check if amount, office, or receipt_date changed
+            // Row still exists and is 'paid' -> never rewrite history due to receipt_date changes;
+            // only reconcile if amount or office identity actually changed.
             $newRow = $newById[$rowId];
             $newCalc = VehicleLedgerRepository::calculateRowNetAndSarfCents($newRow);
             $newCents = $newCalc['total_cents'];
@@ -2086,7 +2383,6 @@ class ReceiptRepository {
 
             if ($newCents !== $oldPostedCents
                 || ($newCents > 0 && $newOfficeId !== $oldPostedOfficeId)
-                || ($oldPostedCents > 0 && $effectiveDate !== $oldPostedDate)
             ) {
                 if ($oldPostedCents > 0) {
                     $revT = $treasuryRepo->reverseByReferenceForUser($username, $rowRefId, self::REF_TYPE_ROW_DISBURSEMENT);
@@ -2113,7 +2409,7 @@ class ReceiptRepository {
                         'client_type'    => 'office',
                         'client_name'    => $officeName,
                         'receipt_number' => $receiptNumStr,
-                        'date'           => $effectiveDate,
+                        'date'           => $today,
                         'applied_at'     => $now,
                         'description'    => $desc,
                         'note'           => $desc,
@@ -2133,7 +2429,7 @@ class ReceiptRepository {
                         'reference_type'     => self::REF_TYPE_ROW_DISBURSEMENT,
                         'reference_id'       => $rowRefId,
                         'receipt_number'     => $receiptNumStr,
-                        'date'               => $effectiveDate,
+                        'date'               => $today,
                         'applied_at'         => $now,
                         'note'               => self::officeRowCreditNote($updatedReceipt),
                         'is_reversed'        => 0,
@@ -2168,7 +2464,6 @@ class ReceiptRepository {
         if ($payStatus === 'paid') {
             $oldPostedPaidCents = !empty($payPairCheck['treasury']) ? intval($payPairCheck['treasury'][0]['amount']) : 0;
             $oldPostedOwnerId = !empty($payPairCheck['treasury']) ? strval($payPairCheck['treasury'][0]['client_id'] ?? '') : $oldOwnerId;
-            $oldPostedDate = !empty($payPairCheck['treasury']) ? strval($payPairCheck['treasury'][0]['date'] ?? '') : '';
 
             $newPaidCents = intval($updatedReceipt['paid'] ?? 0);
             if ($newPaidCents < 0) {
@@ -2188,7 +2483,6 @@ class ReceiptRepository {
 
             if ($newPaidCents !== $oldPostedPaidCents
                 || ($newPaidCents > 0 && $newOwnerId !== $oldPostedOwnerId)
-                || ($oldPostedPaidCents > 0 && $effectiveDate !== $oldPostedDate)
             ) {
                 if ($oldPostedPaidCents > 0) {
                     $revT = $treasuryRepo->reverseByReferenceForUser($username, $receiptRefId, self::REF_TYPE_RECEIPT_PAYMENT);
@@ -2216,7 +2510,7 @@ class ReceiptRepository {
                         'client_type'    => 'owner',
                         'client_name'    => $ownerName,
                         'receipt_number' => $receiptNumStr,
-                        'date'           => $effectiveDate,
+                        'date'           => $today,
                         'applied_at'     => $now,
                         'description'    => $exactDesc,
                         'note'           => $exactDesc,
@@ -2234,7 +2528,7 @@ class ReceiptRepository {
                         'reference_type' => self::REF_TYPE_RECEIPT_PAYMENT,
                         'reference_id'   => $receiptRefId,
                         'receipt_number' => $receiptNumStr,
-                        'date'           => $effectiveDate,
+                        'date'           => $today,
                         'applied_at'     => $now,
                         'note'           => $exactDesc,
                         'is_reversed'    => 0,

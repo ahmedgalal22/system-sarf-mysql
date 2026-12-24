@@ -70,7 +70,7 @@ function _requireText(value, label) {
  * INPUT:  decimal values from UI  (e.g. total: 1500.50)
  * OUTPUT: clean object with cents (e.g. total: 150050)
  */
-function _validate(data) {
+function _validate(data, options = {}) {
   if (!data || typeof data !== 'object') {
     throw new Error('[FinancialService] data must be a plain object.');
   }
@@ -93,6 +93,29 @@ function _validate(data) {
     throw new Error('[FinancialService] client_type must be owner or office.');
   }
 
+  // Only unchanged legacy disbursed rows from an existing saved receipt may keep an empty vehicle_id.
+  const legacyDisbursedById = new Map();
+  const existingReceipt = options && options.existingReceipt;
+  if (existingReceipt && typeof existingReceipt === 'object') {
+    const rawExistingRows = existingReceipt.rows;
+    const existingRows = Array.isArray(rawExistingRows)
+      ? rawExistingRows
+      : (typeof rawExistingRows === 'string'
+        ? (() => { try { return JSON.parse(rawExistingRows) || []; } catch (_) { return []; } })()
+        : []);
+    for (const er of existingRows) {
+      if (!er || typeof er !== 'object' || er._type === 'separator') continue;
+      const rawStatus = String(er.disbursement_status ?? er.row_status ?? er.payout_status ?? er.status ?? er.rowPayment ?? '').trim().toLowerCase();
+      if (rawStatus !== 'paid' && rawStatus !== 'تم صرفه') continue;
+      const eid = String(er.row_id ?? er._rowId ?? '').trim();
+      const evId = er.vehicle_id != null ? String(er.vehicle_id).trim() : '';
+      if (eid && evId === '') {
+        const ePlate = String(er.vehicle_plate ?? er.car ?? '').trim().replace(/\s+/g, ' ');
+        legacyDisbursedById.set(eid, ePlate);
+      }
+    }
+  }
+
   const clientVehicleGroups = new Map();
   for (const row of dataRows) {
     const owner_id = typeof row.owner_id === 'string' ? row.owner_id.trim() : '';
@@ -100,8 +123,17 @@ function _validate(data) {
       throw new Error('[FinancialService] row.owner_id must be a non-empty UUID string.');
     }
     const vehicle_id = typeof row.vehicle_id === 'string' ? row.vehicle_id.trim() : '';
-    if (!vehicle_id) {
+    const row_id = String(row.row_id ?? row._rowId ?? '').trim();
+    const rowPlate = String(row.vehicle_plate ?? row.car ?? '').trim().replace(/\s+/g, ' ');
+    const isUnchangedLegacyDisbursed = vehicle_id === ''
+      && row_id !== ''
+      && legacyDisbursedById.has(row_id)
+      && legacyDisbursedById.get(row_id) === rowPlate;
+    if (!vehicle_id && !isUnchangedLegacyDisbursed) {
       throw new Error('[FinancialService] row.vehicle_id must be a non-empty UUID string.');
+    }
+    if (!vehicle_id) {
+      continue;
     }
 
     const owner_name = typeof row.owner_name === 'string' ? row.owner_name.trim() : '';
@@ -338,7 +370,7 @@ async function updateReceipt(username, id, data, extraOps = []) {
 
   const _existing = await DBProvider.get(STORE.RECEIPTS, id);
 
-  const clean    = _validate(data);
+  const clean    = _validate(data, { existingReceipt: _existing });
   const firstDataRow = (Array.isArray(data.rows) ? data.rows : []).find(r => r && r._type !== 'separator') || null;
   const updateOp = {
     op: 'update', store: STORE.RECEIPTS, id,

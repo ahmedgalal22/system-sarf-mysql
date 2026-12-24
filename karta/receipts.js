@@ -543,6 +543,7 @@ const ReceiptState = {
   editingAccountType: null,
   editingPaymentStatus: null,
   editingReceiptId: null,
+  editingOriginalRows: null,
   isEditing: false,
 };
 
@@ -550,13 +551,24 @@ function _resetReceiptEditingState() {
   ReceiptState.editingAccountType = null;
   ReceiptState.editingPaymentStatus = null;
   ReceiptState.editingReceiptId = null;
+  ReceiptState.editingOriginalRows = null;
   ReceiptState.isEditing = false;
+}
+
+function _cloneReceiptRowsSnapshot(rows) {
+  if (!Array.isArray(rows)) return [];
+  try {
+    return JSON.parse(JSON.stringify(rows));
+  } catch (_) {
+    return rows.map((r) => (r && typeof r === 'object' ? { ...r } : r));
+  }
 }
 
 function _enterReceiptEditMode(receiptData) {
   ReceiptState.editingReceiptId = receiptData?.id ?? null;
   ReceiptState.editingAccountType = receiptData?.account_type ?? null;
   ReceiptState.editingPaymentStatus = receiptData ? getReceiptPaymentStatus(receiptData) : null;
+  ReceiptState.editingOriginalRows = receiptData ? _cloneReceiptRowsSnapshot(receiptData.rows) : null;
   ReceiptState.isEditing = ReceiptState.editingReceiptId != null;
 }
 
@@ -2541,6 +2553,25 @@ function reconcileVehicleSeparators() {
 async function collectReceiptRows() {
   const rows        = document.querySelectorAll('#receiptTableBody tr');
   const receiptRows = [];
+
+  // Preflight edit guards BEFORE any vehicle lookup, creation, or update side effect.
+  // Notes-only edits happen via PUT /api/entities/receipts/update.php, not this form.
+  if (ReceiptState.isEditing && ReceiptState.editingReceiptId) {
+    if (ReceiptState.editingPaymentStatus === RECEIPT_PAYMENT_STATUS.PAID) {
+      throw new Error('لا يمكن تعديل إيصال تم دفعه؛ يجب إعادته أولاً إلى حالة لم يتم دفعه من خلال إجراء تغيير حالة الدفع المعتمد');
+    }
+    if (Array.isArray(ReceiptState.editingOriginalRows)) {
+      const preflightViolation = findDisbursedRowEditViolation(
+        ReceiptState.editingOriginalRows,
+        _buildPreflightRowsFromDom(rows),
+        ReceiptState.editingReceiptId
+      );
+      if (preflightViolation) {
+        throw new Error(preflightViolation.message);
+      }
+    }
+  }
+
   const owners = await OwnersModule.getAllOwners();
 
   for (const row of rows) {
@@ -2556,6 +2587,71 @@ async function collectReceiptRows() {
     }
 
     const plate = normalizeOptionalString(_field(row, 'receipt-car'));
+    const preservedRowId = row.dataset?.rowId ? String(row.dataset.rowId).trim() : null;
+    const origDisbursed = _findOriginalDisbursedRowById(preservedRowId);
+
+    // Every unchanged disbursed row (populated vehicle_id or legacy empty/NULL
+    // vehicle_id) preserves its original identity fields without calling
+    // resolveVehicle() or creating/updating vehicle records (driver_name / owner_id).
+    // Verify DOM protected fields against the original snapshot before preserving;
+    // any edit or deletion is still rejected by preflight, validateBeforeSave(), and backend.
+    if (origDisbursed) {
+      const domSnapshot = _buildDomRowSnapshot(row, preservedRowId || '', origDisbursed, null);
+      if (!_isProtectedDomUnchanged(origDisbursed, domSnapshot)) {
+        const violation = findDisbursedRowEditViolation(
+          ReceiptState.editingOriginalRows,
+          _buildPreflightRowsFromDom(rows),
+          ReceiptState.editingReceiptId
+        );
+        throw new Error(violation?.message || 'لا يمكن تعديل صف تم صرفه');
+      }
+
+      const origPlateRaw = origDisbursed.vehicle_plate ?? origDisbursed.car ?? null;
+      const preservedStatus = getRowDisbursementStatus(origDisbursed);
+      const preservedVehicleId = Object.prototype.hasOwnProperty.call(origDisbursed, 'vehicle_id')
+        ? origDisbursed.vehicle_id
+        : null;
+      const preservedOwnerId = origDisbursed.owner_id != null ? String(origDisbursed.owner_id) : null;
+      const preservedOwnerName = origDisbursed.owner_name ?? null;
+      const preservedDriverName = Object.prototype.hasOwnProperty.call(origDisbursed, 'driver_name')
+        ? origDisbursed.driver_name
+        : null;
+
+      receiptRows.push({
+        _type              : 'data',
+        ...(preservedRowId ? { _rowId: preservedRowId, row_id: preservedRowId } : {}),
+        disbursement_status: preservedStatus,
+        payout_status      : preservedStatus,
+        rowPayment         : preservedStatus,
+        owner_id           : preservedOwnerId,
+        owner_name         : preservedOwnerName,
+        kartano            : domSnapshot.kartano,
+        date               : domSnapshot.date,
+        data               : domSnapshot.data,
+        driver_name        : preservedDriverName,
+        car                : origDisbursed.car ?? origPlateRaw,
+        vehicle_id         : preservedVehicleId,
+        vehicle_plate      : origPlateRaw,
+        bolsa              : null, // محذوف من الواجهة — نحفظ null للتوافق مع البيانات القديمة
+        loading            : domSnapshot.loading,
+        taktik             : domSnapshot.taktik,
+        type               : domSnapshot.type,
+        office             : domSnapshot.office,
+        weight             : domSnapshot.weight,
+        deficit            : domSnapshot.deficit,
+        noloon             : domSnapshot.noloon,
+        ohda               : domSnapshot.ohda,
+        officeAmount       : domSnapshot.officeAmount,
+        add                : domSnapshot.add,
+        sarf               : domSnapshot.sarf,
+        net                : domSnapshot.net,
+        ...(Object.prototype.hasOwnProperty.call(origDisbursed, 'notes')
+          ? { notes: origDisbursed.notes }
+          : {}),
+      });
+      continue;
+    }
+
     // Owner comes from clientInput (top of form), not from each row
     const client = _selectedClient();
     if (!client) {
@@ -2592,7 +2688,6 @@ async function collectReceiptRows() {
     }
     const finalOwner = vehicleOwner;
 
-    const preservedRowId = row.dataset?.rowId ? String(row.dataset.rowId).trim() : null;
     const preservedStatus = row.dataset?.disbursementStatus
       ? getRowDisbursementStatus({ disbursement_status: row.dataset.disbursementStatus })
       : ROW_DISBURSEMENT_STATUS.UNPAID;
@@ -2663,9 +2758,271 @@ async function collectRawData() {
   };
 }
 
+// ─── DISBURSED ROW EDIT GUARD (PRE-SAVE UX CHECK; SERVER IS AUTHORITATIVE) ───
+
+function _normalizeDisbursedRowText(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'boolean') return value ? '1' : '0';
+  return String(value).trim().replace(/\s+/g, ' ');
+}
+
+function _normalizeDisbursedRowKey(value) {
+  return _normalizeDisbursedRowText(value).toLowerCase();
+}
+
+function _normalizeDisbursedRowDecimal(value) {
+  if (value === null || value === undefined) return '0';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return '0';
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+      return `__INVALID__:${trimmed}`;
+    }
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) return `__INVALID__:${trimmed}`;
+    const fixed = (Math.round(num * 1e6) / 1e6).toFixed(6).replace(/\.?0+$/, '');
+    return fixed === '' || fixed === '-0' ? '0' : fixed;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return `__INVALID__:${String(value)}`;
+    const fixed = (Math.round(value * 1e6) / 1e6).toFixed(6).replace(/\.?0+$/, '');
+    return fixed === '' || fixed === '-0' ? '0' : fixed;
+  }
+  return `__INVALID__:${String(value)}`;
+}
+
+function _extractExplicitDisbursedRowId(row) {
+  if (!row || typeof row !== 'object') return null;
+  for (const key of ['row_id', '_rowId', 'id']) {
+    const v = row[key];
+    if (v !== null && v !== undefined && (typeof v === 'string' || typeof v === 'number')) {
+      const s = String(v).trim();
+      if (s !== '') return s;
+    }
+  }
+  return null;
+}
+
+function _extractRawOfficeId(row) {
+  if (!row || typeof row !== 'object' || !Object.prototype.hasOwnProperty.call(row, 'office_id')) return null;
+  const v = row.office_id;
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number' && Number.isInteger(v) && v > 0) return v;
+  if ((typeof v === 'string' || typeof v === 'number') && /^[1-9]\d*$/.test(String(v).trim())) {
+    return parseInt(String(v).trim(), 10);
+  }
+  return -1;
+}
+
+function _calculateRowNetAndSarfCentsForGuard(row) {
+  const hasFormulaInputs = Object.prototype.hasOwnProperty.call(row, 'weight')
+    || Object.prototype.hasOwnProperty.call(row, 'noloon');
+  const netDecimal = (!hasFormulaInputs && row.net !== undefined && row.net !== null && row.net !== '')
+    ? Math.round((Number(row.net) || 0) * 100) / 100
+    : calculateRowNet(row);
+  const sarfDecimal = Math.round((Number(row.sarf) || 0) * 100) / 100;
+  const netCents = Math.round(netDecimal * 100);
+  const sarfCents = Math.round(sarfDecimal * 100);
+  return { net_cents: netCents, sarf_cents: sarfCents, total_cents: netCents + sarfCents };
+}
+
+function _extractProtectedRowFields(row) {
+  const calc = _calculateRowNetAndSarfCentsForGuard(row);
+  return {
+    kartano      : _normalizeDisbursedRowText(row.kartano),
+    date         : _normalizeDisbursedRowText(row.date),
+    data         : _normalizeDisbursedRowText(row.data),
+    vehicle_plate: _normalizeDisbursedRowText(row.vehicle_plate ?? row.car),
+    vehicle_id   : _normalizeDisbursedRowText(row.vehicle_id),
+    owner_id     : _normalizeDisbursedRowText(row.owner_id),
+    office       : _normalizeDisbursedRowKey(row.office),
+    loading      : _normalizeDisbursedRowText(row.loading),
+    taktik       : _normalizeDisbursedRowText(row.taktik),
+    type         : _normalizeDisbursedRowText(row.type),
+    notes        : _normalizeDisbursedRowText(row.notes),
+    weight       : _normalizeDisbursedRowDecimal(row.weight),
+    deficit      : _normalizeDisbursedRowDecimal(row.deficit),
+    noloon       : _normalizeDisbursedRowDecimal(row.noloon),
+    ohda         : _normalizeDisbursedRowDecimal(row.ohda),
+    officeAmount : _normalizeDisbursedRowDecimal(row.officeAmount ?? row.office_amount),
+    add          : _normalizeDisbursedRowDecimal(row.add),
+    sarf         : _normalizeDisbursedRowDecimal(row.sarf),
+    net_cents    : String(calc.net_cents),
+    sarf_cents   : String(calc.sarf_cents),
+    total_cents  : String(calc.total_cents),
+  };
+}
+
+/**
+ * Pre-save check comparing submitted rows against the original receipt snapshot.
+ * Only rejects when an originally disbursed ('paid') row was deleted or had a
+ * protected business/financial field modified. Does NOT warn merely because
+ * the receipt contains a disbursed row.
+ * Note: UX-only guard — the backend independently enforces this under FOR UPDATE.
+ */
+function findDisbursedRowEditViolation(originalRows, submittedRows, receiptId = '') {
+  if (!Array.isArray(originalRows) || !Array.isArray(submittedRows)) return null;
+
+  const disbursedById = new Map();
+  originalRows.forEach((row, idx) => {
+    if (!row || typeof row !== 'object' || row._type === 'separator') return;
+    if (getRowDisbursementStatus(row) !== ROW_DISBURSEMENT_STATUS.PAID) return;
+    const stableId = getStableRowId(row, receiptId, idx);
+    disbursedById.set(stableId, row);
+  });
+
+  if (disbursedById.size === 0) return null;
+
+  const submittedById = new Map();
+  submittedRows.forEach((row) => {
+    if (!row || typeof row !== 'object' || row._type === 'separator') return;
+    const sid = _extractExplicitDisbursedRowId(row);
+    if (sid !== null) submittedById.set(sid, row);
+  });
+
+  for (const [rowId, oldRow] of disbursedById.entries()) {
+    const kartano = _normalizeDisbursedRowText(oldRow.kartano);
+    const label = kartano !== '' ? `الصف رقم الكارتة (${kartano})` : 'الصف المصروف';
+
+    if (!submittedById.has(rowId)) {
+      return {
+        reason: 'deleted',
+        row_id: rowId,
+        kartano,
+        fields: ['_deleted'],
+        message: `لا يمكن حذف ${label} لأنه تم صرفه بالفعل؛ يجب إعادته أولاً إلى حالة لم يتم صرفه`,
+      };
+    }
+
+    const newRow = submittedById.get(rowId);
+    const oldFields = _extractProtectedRowFields(oldRow);
+    const newFields = _extractProtectedRowFields(newRow);
+    const changed = [];
+
+    for (const [field, oldVal] of Object.entries(oldFields)) {
+      const newVal = newFields[field];
+      if (oldVal !== newVal) changed.push(field);
+    }
+
+    const oldOfficeId = _extractRawOfficeId(oldRow);
+    const rawNewOfficeId = _extractRawOfficeId(newRow);
+    if (rawNewOfficeId === -1) {
+      changed.push('office_id');
+    } else if (rawNewOfficeId !== null && (oldOfficeId === null || rawNewOfficeId !== oldOfficeId)) {
+      changed.push('office_id');
+    }
+
+    if (changed.length > 0) {
+      return {
+        reason: 'modified',
+        row_id: rowId,
+        kartano,
+        fields: [...new Set(changed)],
+        message: `لا يمكن تعديل ${label} لأنه تم صرفه بالفعل؛ يجب إعادته أولاً إلى حالة لم يتم صرفه`,
+      };
+    }
+  }
+
+  return null;
+}
+
+function _findOriginalDisbursedRowById(rowId) {
+  if (!ReceiptState.isEditing || !Array.isArray(ReceiptState.editingOriginalRows) || !rowId) {
+    return null;
+  }
+  const cleanId = String(rowId).trim();
+  if (!cleanId) return null;
+  for (let idx = 0; idx < ReceiptState.editingOriginalRows.length; idx++) {
+    const orig = ReceiptState.editingOriginalRows[idx];
+    if (!orig || typeof orig !== 'object' || orig._type === 'separator') continue;
+    if (getRowDisbursementStatus(orig) !== ROW_DISBURSEMENT_STATUS.PAID) continue;
+    const stableId = getStableRowId(orig, ReceiptState.editingReceiptId || '', idx);
+    if (stableId === cleanId) return orig;
+  }
+  return null;
+}
+
+function _buildDomRowSnapshot(row, preservedRowId, origDisbursed, client) {
+  const plate = normalizeOptionalString(_field(row, 'receipt-car'));
+  return {
+    _type        : 'data',
+    ...(preservedRowId ? { _rowId: preservedRowId, row_id: preservedRowId } : {}),
+    kartano      : normalizeOptionalString(_field(row, 'receipt-kartano')),
+    date         : normalizeOptionalString(_field(row, 'receipt-date')),
+    data         : normalizeOptionalString(_field(row, 'receipt-data')),
+    car          : plate,
+    vehicle_plate: plate,
+    vehicle_id   : origDisbursed ? (origDisbursed.vehicle_id ?? null) : null,
+    owner_id     : origDisbursed ? (origDisbursed.owner_id ?? null) : (client?.id ?? null),
+    notes        : origDisbursed ? (origDisbursed.notes ?? null) : null,
+    loading      : normalizeOptionalString(_field(row, 'receipt-loading')),
+    taktik       : normalizeOptionalString(_field(row, 'receipt-taktik')),
+    type         : normalizeOptionalString(_field(row, 'receipt-type')),
+    office       : normalizeOptionalString(_field(row, 'receipt-office')),
+    weight       : _num(row, 'receipt-weight'),
+    deficit      : _deficitNum(row),
+    noloon       : _num(row, 'receipt-noloon'),
+    ohda         : _num(row, 'receipt-ohda'),
+    officeAmount : _num(row, 'receipt-office-amount'),
+    add          : _num(row, 'receipt-add'),
+    sarf         : _num(row, 'receipt-sarf'),
+    net          : _num(row, 'receipt-net'),
+  };
+}
+
+function _isProtectedDomUnchanged(origDisbursed, domSnapshot) {
+  const before = _extractProtectedRowFields(origDisbursed);
+  const after = _extractProtectedRowFields(domSnapshot);
+  for (const key of Object.keys(before)) {
+    if (before[key] !== after[key]) return false;
+  }
+  return true;
+}
+
+function _buildPreflightRowsFromDom(rows) {
+  const snapshot = [];
+  const client = _selectedClient();
+  for (const row of rows) {
+    if (row.id === 'receiptFillArrowRow') continue;
+    if (row.classList.contains(SEPARATOR_CLASS)) {
+      snapshot.push({ _type: 'separator' });
+      continue;
+    }
+    const preservedRowId = row.dataset?.rowId ? String(row.dataset.rowId).trim() : '';
+    const origDisbursed = _findOriginalDisbursedRowById(preservedRowId);
+    snapshot.push(_buildDomRowSnapshot(row, preservedRowId, origDisbursed, client));
+  }
+  return snapshot;
+}
+
+function _isUnchangedLegacyDisbursedRow(row) {
+  if (!row || typeof row !== 'object' || row._type === 'separator') return false;
+  const sid = _extractExplicitDisbursedRowId(row);
+  const orig = _findOriginalDisbursedRowById(sid);
+  if (!orig) return false;
+  if (_normalizeDisbursedRowText(orig.vehicle_id) !== '' || _normalizeDisbursedRowText(row.vehicle_id) !== '') {
+    return false;
+  }
+  const origPlate = _normalizeDisbursedRowText(orig.vehicle_plate ?? orig.car);
+  const newPlate = _normalizeDisbursedRowText(row.vehicle_plate ?? row.car);
+  return origPlate === newPlate;
+}
+
 // ─── VALIDATION ───────────────────────────────────────────────────────────────
 
 async function validateBeforeSave(rawData) {
+  if (ReceiptState.isEditing && ReceiptState.editingReceiptId && Array.isArray(ReceiptState.editingOriginalRows)) {
+    const disbursedViolation = findDisbursedRowEditViolation(
+      ReceiptState.editingOriginalRows,
+      rawData.rows,
+      ReceiptState.editingReceiptId
+    );
+    if (disbursedViolation) {
+      alert(disbursedViolation.message);
+      return false;
+    }
+  }
+
   if (!rawData.receipt_date) {
     alert('الرجاء إدخال التاريخ');
     return false;
@@ -2743,7 +3100,7 @@ async function validateBeforeSave(rawData) {
   }
 
   const invalidVehicles = rawData.rows
-    .filter(r => r._type !== 'separator' && !r.vehicle_id);
+    .filter(r => r._type !== 'separator' && !r.vehicle_id && !_isUnchangedLegacyDisbursedRow(r));
   if (invalidVehicles.length > 0) {
     alert('⚠️ يجب اختيار مركبة مسجلة من القائمة لكل صف.');
     return false;
@@ -2757,7 +3114,7 @@ async function validateBeforeSave(rawData) {
   }
 
   const invalidVehicleOwners = rawData.rows
-    .filter(r => r._type !== 'separator' && (!r.owner_id || !r.vehicle_id));
+    .filter(r => r._type !== 'separator' && (!r.owner_id || (!r.vehicle_id && !_isUnchangedLegacyDisbursedRow(r))));
   if (invalidVehicleOwners.length > 0) {
     alert('⚠️ يجب أن تكون كل مركبة مرتبطة بمالك مركبة مسجل.');
     return false;
@@ -3563,6 +3920,7 @@ export {
   convertShortageToCalculationValue,
   formatReceiptInputNumber,
   formatShortageForInput,
+  findDisbursedRowEditViolation,
   COL_DEFS,
   DATA_COL_COUNT,
 };
