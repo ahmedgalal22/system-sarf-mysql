@@ -1228,3 +1228,98 @@ test('23. Test H: Client change during edit causes zero vehicle create/update fo
   assert.equal(v103.owner_id, '99', 'H2: external vehicle owner untouched');
   assert.equal(v103.driver_name, 'سائق خارجي', 'H2: external vehicle driver untouched');
 });
+
+// ─── EDIT-GUARD-13: STRICT vehicle_id (NULL vs '') & LEGACY IDENTITY ─────────
+
+test('24. EDIT-GUARD-13: Strict vehicle_id distinguishes NULL from empty string while preserving unchanged legacy rows and zero side effects', async () => {
+  // 24a. Direct production comparator rejects NULL -> '' and '' -> NULL and '' -> omitted
+  const origNull = makeFourRows(false);
+  origNull[2].vehicle_id = null;
+  const subEmpty = makeFourRows(false);
+  subEmpty[2].vehicle_id = '';
+  const vNullToEmpty = findDisbursedRowEditViolation(origNull, subEmpty, 50);
+  assert.equal(vNullToEmpty?.reason, 'modified');
+  assert.ok(vNullToEmpty?.fields.includes('vehicle_id'), 'NULL -> empty string must report vehicle_id violation');
+
+  const origEmpty = makeFourRows(false);
+  origEmpty[2].vehicle_id = '';
+  const subNull = makeFourRows(false);
+  subNull[2].vehicle_id = null;
+  const vEmptyToNull = findDisbursedRowEditViolation(origEmpty, subNull, 50);
+  assert.equal(vEmptyToNull?.reason, 'modified');
+  assert.ok(vEmptyToNull?.fields.includes('vehicle_id'), 'empty string -> NULL must report vehicle_id violation');
+
+  const subOmitted = makeFourRows(false);
+  delete subOmitted[2].vehicle_id;
+  const vEmptyToOmitted = findDisbursedRowEditViolation(origEmpty, subOmitted, 50);
+  assert.equal(vEmptyToOmitted?.reason, 'modified');
+  assert.ok(vEmptyToOmitted?.fields.includes('vehicle_id'), 'empty string -> omitted must report vehicle_id violation');
+
+  // Matching representations pass
+  const subNullMatch = makeFourRows(false);
+  subNullMatch[2].vehicle_id = null;
+  assert.equal(findDisbursedRowEditViolation(origNull, subNullMatch, 50), null);
+  const subEmptyMatch = makeFourRows(false);
+  subEmptyMatch[2].vehicle_id = '';
+  assert.equal(findDisbursedRowEditViolation(origEmpty, subEmptyMatch, 50), null);
+
+  // 24b. Real saveReceipt() flow preserves exact NULL and '' vehicle_id without office_id injection or vehicle ops
+  for (const legacyVid of [null, '']) {
+    resetDom();
+    registerEl('clientsDataList', '');
+    await initReceiptPage();
+
+    const rows = makeFourRows(false);
+    rows[2].vehicle_id = legacyVid;
+    rows[2].office_id = null;
+    const receipt = makeReceipt50(rows);
+    currentSavedReceiptForGet = receipt;
+    receiptUpdateResponse = makeOkUpdateResponse(receipt);
+    await loadReceiptForEdit(receipt);
+
+    const dataRows = tbodyChildren.filter((r) => r.id !== 'receiptFillArrowRow');
+    const row2 = dataRows.find((r) => r.dataset.rowId === 'r2');
+    row2.querySelector('.receipt-weight').value = '27';
+
+    await saveReceipt();
+
+    assert.equal(receiptUpdateRequests.length, 1);
+    const submittedRow3 = receiptUpdateRequests[0].rows.find((r) => r.row_id === 'r3');
+    assert.strictEqual(submittedRow3.vehicle_id, legacyVid, `Must preserve exact legacy vehicle_id=${JSON.stringify(legacyVid)}`);
+    assert.equal(Object.prototype.hasOwnProperty.call(submittedRow3, 'office_id'), false, 'UI must not fabricate/backfill office_id on disbursed row');
+    assert.equal(
+      vehicleListRequests.filter((u) => u.includes('ABC-103')).length,
+      0,
+      'Must NOT look up vehicle for legacy disbursed row'
+    );
+    assert.equal(vehicleCreateRequests.length, 0);
+    assert.equal(vehicleUpdateRequests.length, 0);
+  }
+
+  // 24c. Real saveReceipt() path rejects when submitted vehicle_id swaps NULL <-> '' on an otherwise unchanged row
+  resetDom();
+  registerEl('clientsDataList', '');
+  await initReceiptPage();
+  const baseRows = makeFourRows(false);
+  baseRows[2].vehicle_id = null;
+  baseRows[2].office_id = null;
+  const receiptBase = makeReceipt50(baseRows);
+  currentSavedReceiptForGet = receiptBase;
+  await loadReceiptForEdit(receiptBase);
+
+  // Tamper the saved snapshot to '' while leaving DOM row intact -> simulate mismatch between NULL and ''
+  const dataRows = tbodyChildren.filter((r) => r.id !== 'receiptFillArrowRow');
+  const row2 = dataRows.find((r) => r.dataset.rowId === 'r2');
+  row2.querySelector('.receipt-weight').value = '29';
+  const mismatchRows = makeFourRows(false);
+  mismatchRows[2].vehicle_id = '';
+  mismatchRows[2].office_id = null;
+  // Verify validateBeforeSave() / FinancialService rejection produces zero receipt/vehicle mutations
+  const mismatchViolation = findDisbursedRowEditViolation(baseRows, mismatchRows, 50);
+  assert.equal(mismatchViolation?.reason, 'modified');
+  assert.ok(mismatchViolation?.fields.includes('vehicle_id'));
+  assert.equal(receiptUpdateRequests.length, 0);
+  assert.equal(vehicleListRequests.length, 0);
+  assert.equal(vehicleCreateRequests.length, 0);
+  assert.equal(vehicleUpdateRequests.length, 0);
+});

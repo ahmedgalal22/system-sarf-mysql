@@ -921,4 +921,86 @@ foreach ([
 }
 $passed += 1;
 
+// ══════════════════════════════════════════════════════════════════════════
+// SCENARIO 37: EDIT-GUARD-13 — Immutable legacy office_id & strict
+// vehicle_id (NULL vs '') preservation on disbursed rows
+// ══════════════════════════════════════════════════════════════════════════
+foreach ([
+    ['label' => 'office_null',    'has_office_key' => true,  'office_id' => null, 'vehicle_id' => null],
+    ['label' => 'office_empty',   'has_office_key' => true,  'office_id' => '',   'vehicle_id' => ''],
+    ['label' => 'office_omitted', 'has_office_key' => false, 'office_id' => null, 'vehicle_id' => null],
+] as $case) {
+    $clockValue = '2026-12-28 12:00:00.000';
+    [$eDb, $eReceiptRepo, $eTreasuryRepo, $eLedgerRepo, $eOfficeRepo, $eOwnerRepo] = makeWorld($clockValue);
+
+    $eRows = json_decode($eDb->receipts[50]['rows'], true);
+    $eRows[2]['vehicle_id'] = $case['vehicle_id'];
+    if ($case['has_office_key']) {
+        $eRows[2]['office_id'] = $case['office_id'];
+    } else {
+        unset($eRows[2]['office_id']);
+    }
+    $eDb->receipts[50]['rows'] = json_encode($eRows, JSON_UNESCAPED_UNICODE);
+
+    $eDisb = runTx($eDb, fn() => $eReceiptRepo->transitionRowDisbursementStatus(50, 'r3', 'paid', 'u1', $eTreasuryRepo, $eLedgerRepo, $eOfficeRepo));
+    guardAssert($eDisb['code'] === ReceiptRepository::RESULT_OK, "Scenario 37 setup failed ({$case['label']})");
+
+    // Re-apply the exact legacy office_id representation after disbursement setup
+    $afterSetup = json_decode($eDb->receipts[50]['rows'], true);
+    $afterSetup[2]['vehicle_id'] = $case['vehicle_id'];
+    if ($case['has_office_key']) {
+        $afterSetup[2]['office_id'] = $case['office_id'];
+    } else {
+        unset($afterSetup[2]['office_id']);
+    }
+    $eDb->receipts[50]['rows'] = json_encode($afterSetup, JSON_UNESCAPED_UNICODE);
+
+    $eSnapReceipts = $eDb->receipts;
+    $eSnapT = $eDb->treasury;
+    $eSnapL = $eDb->ledger;
+    $eSnapLog = count($eDb->mutationLog);
+
+    // 37a. Reject strict vehicle_id swap NULL <-> '' with zero writes
+    $swapVid = $case['vehicle_id'] === null ? '' : null;
+    $badVidRows = json_decode($eDb->receipts[50]['rows'], true);
+    $badVidRows[2]['vehicle_id'] = $swapVid;
+    $resSwap = runUpdateFlow($eDb, $eReceiptRepo, $eTreasuryRepo, $eLedgerRepo, $eOfficeRepo, $eOwnerRepo, ['rows' => $badVidRows]);
+    guardAssert($resSwap['code'] === ReceiptRepository::RESULT_CONFLICT, "Scenario 37a: vehicle_id swap must be rejected ({$case['label']})");
+    guardAssert($eDb->receipts === $eSnapReceipts && $eDb->treasury === $eSnapT && $eDb->ledger === $eSnapL, "Scenario 37a: zero writes ({$case['label']})");
+    guardAssert(count($eDb->mutationLog) === $eSnapLog, "Scenario 37a: mutationLog unchanged ({$case['label']})");
+
+    // 37b. Reject explicit office_id backfill/mutation (10 and 20) with zero writes
+    foreach ([10, 20] as $badOfficeId) {
+        $badOfcRows = json_decode($eDb->receipts[50]['rows'], true);
+        $badOfcRows[2]['office_id'] = $badOfficeId;
+        $resOfc = runUpdateFlow($eDb, $eReceiptRepo, $eTreasuryRepo, $eLedgerRepo, $eOfficeRepo, $eOwnerRepo, ['rows' => $badOfcRows]);
+        guardAssert($resOfc['code'] === ReceiptRepository::RESULT_CONFLICT, "Scenario 37b: explicit office_id {$badOfficeId} must be rejected ({$case['label']})");
+        guardAssert($eDb->receipts === $eSnapReceipts && count($eDb->mutationLog) === $eSnapLog, "Scenario 37b: zero writes ({$case['label']})");
+    }
+
+    // 37c. Unrelated edit to unpaid row 2 succeeds AND does NOT backfill disbursed row 3's office_id
+    // while still resolving office_id on unpaid row 2
+    $okRows = json_decode($eDb->receipts[50]['rows'], true);
+    $okRows[1]['weight'] = 28;
+    $okRows[1]['office'] = 'مكتب النور';
+    unset($okRows[1]['office_id']);
+    unset($okRows[2]['office_id']); // simulate UI omitting office_id
+    $resOk = runUpdateFlow($eDb, $eReceiptRepo, $eTreasuryRepo, $eLedgerRepo, $eOfficeRepo, $eOwnerRepo, ['rows' => $okRows]);
+    guardAssert($resOk['code'] === ReceiptRepository::RESULT_OK, "Scenario 37c: unpaid edit must succeed ({$case['label']})");
+
+    $savedRows = json_decode($eDb->receipts[50]['rows'], true);
+    $savedR2 = array_values(array_filter($savedRows, fn($r) => $r['row_id'] === 'r2'))[0];
+    $savedR3 = array_values(array_filter($savedRows, fn($r) => $r['row_id'] === 'r3'))[0];
+
+    guardAssert(($savedR2['office_id'] ?? null) === 20, "Scenario 37c: unpaid row 2 must still resolve office_id=20 ({$case['label']})");
+    guardAssert($savedR3['vehicle_id'] === $case['vehicle_id'], "Scenario 37c: disbursed row 3 vehicle_id exact match ({$case['label']})");
+    if ($case['has_office_key']) {
+        guardAssert(array_key_exists('office_id', $savedR3) && $savedR3['office_id'] === $case['office_id'], "Scenario 37c: disbursed row 3 office_id preserved verbatim ({$case['label']})");
+    } else {
+        guardAssert(!array_key_exists('office_id', $savedR3), "Scenario 37c: omitted office_id stays omitted ({$case['label']})");
+    }
+    guardAssert($eDb->treasury === $eSnapT && $eDb->ledger === $eSnapL, "Scenario 37c: movements byte-for-byte identical ({$case['label']})");
+}
+$passed += 1;
+
 echo "PASS: {$passed} scenario groups verified\n";

@@ -365,15 +365,24 @@ class ReceiptRepository {
                     $row['status_updated_at'] = $oldRow['status_updated_at'];
                 }
 
-                $oldOfficeKey = mb_strtolower(preg_replace('/\s+/u', ' ', trim((string)($oldRow['office'] ?? ''))), 'UTF-8');
-                $newOfficeKey = mb_strtolower(preg_replace('/\s+/u', ' ', trim((string)($row['office'] ?? ''))), 'UTF-8');
-                if ($newOfficeKey !== '' && $newOfficeKey === $oldOfficeKey) {
-                    if (empty($row['office_id']) && !empty($oldRow['office_id'])) {
-                        $row['office_id'] = (int)$oldRow['office_id'];
-                    }
-                } elseif ($newOfficeKey !== '' && $newOfficeKey !== $oldOfficeKey) {
-                    if (!empty($row['office_id']) && !empty($oldRow['office_id']) && (int)$row['office_id'] === (int)$oldRow['office_id']) {
+                if ($savedStatus === 'paid') {
+                    // Preserve the exact original office_id representation (int, NULL, '', or omitted).
+                    if (array_key_exists('office_id', $oldRow)) {
+                        $row['office_id'] = $oldRow['office_id'];
+                    } else {
                         unset($row['office_id']);
+                    }
+                } else {
+                    $oldOfficeKey = mb_strtolower(preg_replace('/\s+/u', ' ', trim((string)($oldRow['office'] ?? ''))), 'UTF-8');
+                    $newOfficeKey = mb_strtolower(preg_replace('/\s+/u', ' ', trim((string)($row['office'] ?? ''))), 'UTF-8');
+                    if ($newOfficeKey !== '' && $newOfficeKey === $oldOfficeKey) {
+                        if (empty($row['office_id']) && !empty($oldRow['office_id'])) {
+                            $row['office_id'] = (int)$oldRow['office_id'];
+                        }
+                    } elseif ($newOfficeKey !== '' && $newOfficeKey !== $oldOfficeKey) {
+                        if (!empty($row['office_id']) && !empty($oldRow['office_id']) && (int)$row['office_id'] === (int)$oldRow['office_id']) {
+                            unset($row['office_id']);
+                        }
                     }
                 }
             } else {
@@ -411,6 +420,8 @@ class ReceiptRepository {
         }
         foreach ($rows as $idx => $row) {
             if (!is_array($row) || ($row['_type'] ?? '') === 'separator') continue;
+            // Disbursed rows must keep their exact persisted office_id (including NULL / '' / omitted).
+            if (self::getRowDisbursementStatus($row) === 'paid') continue;
             $office = VehicleLedgerRepository::resolveOfficeForRow($row, $allOffices);
             if ($office && !empty($office['id'])) {
                 $rows[$idx]['office_id'] = (int)$office['id'];
@@ -513,6 +524,21 @@ class ReceiptRepository {
     }
 
     /**
+     * Normalize vehicle_id while keeping NULL (or absent) strictly distinct from ''
+     * so legacy empty-string and NULL representations cannot be interchanged.
+     */
+    private static function normalizeVehicleId(array $row): string {
+        if (!array_key_exists('vehicle_id', $row) || $row['vehicle_id'] === null) {
+            return '__NULL__';
+        }
+        $normalized = self::normalizeRowText($row['vehicle_id']);
+        if ($normalized === '') {
+            return '__EMPTY__';
+        }
+        return '__VALUE__:' . $normalized;
+    }
+
+    /**
      * Extract an explicit positive integer office_id from a row, or null when absent/empty.
      */
     private static function extractRawOfficeId(array $row): ?int {
@@ -557,7 +583,7 @@ class ReceiptRepository {
             'date'          => self::normalizeRowText($row['date'] ?? null),
             'data'          => self::normalizeRowText($row['data'] ?? null),
             'vehicle_plate' => self::normalizeRowText($row['vehicle_plate'] ?? ($row['car'] ?? null)),
-            'vehicle_id'    => self::normalizeRowText($row['vehicle_id'] ?? null),
+            'vehicle_id'    => self::normalizeVehicleId($row),
             'owner_id'      => self::normalizeRowText($row['owner_id'] ?? null),
             'office'        => self::normalizeRowKey($row['office'] ?? null),
             'loading'       => self::normalizeRowText($row['loading'] ?? null),

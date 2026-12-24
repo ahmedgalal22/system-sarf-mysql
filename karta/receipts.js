@@ -2803,6 +2803,23 @@ function _extractExplicitDisbursedRowId(row) {
   return null;
 }
 
+function _normalizeDisbursedVehicleId(row) {
+  if (
+    !row
+    || typeof row !== 'object'
+    || !Object.prototype.hasOwnProperty.call(row, 'vehicle_id')
+    || row.vehicle_id === null
+    || row.vehicle_id === undefined
+  ) {
+    return '__NULL__';
+  }
+  const normalized = _normalizeDisbursedRowText(row.vehicle_id);
+  if (normalized === '') {
+    return '__EMPTY__';
+  }
+  return `__VALUE__:${normalized}`;
+}
+
 function _extractRawOfficeId(row) {
   if (!row || typeof row !== 'object' || !Object.prototype.hasOwnProperty.call(row, 'office_id')) return null;
   const v = row.office_id;
@@ -2833,7 +2850,7 @@ function _extractProtectedRowFields(row) {
     date         : _normalizeDisbursedRowText(row.date),
     data         : _normalizeDisbursedRowText(row.data),
     vehicle_plate: _normalizeDisbursedRowText(row.vehicle_plate ?? row.car),
-    vehicle_id   : _normalizeDisbursedRowText(row.vehicle_id),
+    vehicle_id   : _normalizeDisbursedVehicleId(row),
     owner_id     : _normalizeDisbursedRowText(row.owner_id),
     office       : _normalizeDisbursedRowKey(row.office),
     loading      : _normalizeDisbursedRowText(row.loading),
@@ -2952,7 +2969,9 @@ function _buildDomRowSnapshot(row, preservedRowId, origDisbursed, client) {
     data         : normalizeOptionalString(_field(row, 'receipt-data')),
     car          : plate,
     vehicle_plate: plate,
-    vehicle_id   : origDisbursed ? (origDisbursed.vehicle_id ?? null) : null,
+    vehicle_id   : origDisbursed
+      ? (Object.prototype.hasOwnProperty.call(origDisbursed, 'vehicle_id') ? origDisbursed.vehicle_id : null)
+      : null,
     owner_id     : origDisbursed ? (origDisbursed.owner_id ?? null) : (client?.id ?? null),
     notes        : origDisbursed ? (origDisbursed.notes ?? null) : null,
     loading      : normalizeOptionalString(_field(row, 'receipt-loading')),
@@ -3000,7 +3019,9 @@ function _isUnchangedLegacyDisbursedRow(row) {
   const sid = _extractExplicitDisbursedRowId(row);
   const orig = _findOriginalDisbursedRowById(sid);
   if (!orig) return false;
-  if (_normalizeDisbursedRowText(orig.vehicle_id) !== '' || _normalizeDisbursedRowText(row.vehicle_id) !== '') {
+  const origVidToken = _normalizeDisbursedVehicleId(orig);
+  const newVidToken = _normalizeDisbursedVehicleId(row);
+  if ((origVidToken !== '__NULL__' && origVidToken !== '__EMPTY__') || origVidToken !== newVidToken) {
     return false;
   }
   const origPlate = _normalizeDisbursedRowText(orig.vehicle_plate ?? orig.car);
