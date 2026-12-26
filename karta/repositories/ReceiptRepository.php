@@ -57,6 +57,43 @@ class ReceiptRepository {
 
     // ── Row-Level Disbursement Status Helpers ─────────────────────────────
 
+    private const ROW_STATUS_ALIASES = [
+        'disbursement_status',
+        'row_status',
+        'payout_status',
+        'status',
+        'rowPayment',
+    ];
+
+    /**
+     * Independently validate every submitted row-status alias (never short-circuiting with `??`).
+     * Throws InvalidArgumentException if any non-empty alias attempts to set 'paid'.
+     * When $rejectInvalidPrimary is true, also rejects invalid non-empty values on
+     * `disbursement_status` / `row_status` (preserving existing unpaid-row validation).
+     */
+    private static function assertNoForgedPaidRowStatusAliases(
+        array $row,
+        string $message,
+        bool $rejectInvalidPrimary = false
+    ): void {
+        foreach (self::ROW_STATUS_ALIASES as $aliasKey) {
+            if (!array_key_exists($aliasKey, $row)) {
+                continue;
+            }
+            $rawVal = $row[$aliasKey];
+            if ($rawVal === null || $rawVal === '') {
+                continue;
+            }
+            $validated = self::validateRowDisbursementStatus($rawVal);
+            if ($validated === 'paid') {
+                throw new InvalidArgumentException($message);
+            }
+            if ($rejectInvalidPrimary && $validated === null && in_array($aliasKey, ['disbursement_status', 'row_status'], true)) {
+                throw new InvalidArgumentException($message);
+            }
+        }
+    }
+
     /**
      * Validate a requested row disbursement status against the two supported values:
      *   - 'paid' / 'تم صرفه'       -> 'paid'
@@ -258,9 +295,12 @@ class ReceiptRepository {
                 $normalized[] = $row;
                 continue;
             }
-            if (self::getRowDisbursementStatus($row) === 'paid'
-                || self::validateReceiptPaymentStatus($row['payment_status'] ?? null) === 'paid'
-            ) {
+            self::assertNoForgedPaidRowStatusAliases(
+                $row,
+                'لا يمكن إنشاء صف بحالة مدفوع أو تم صرفه مباشرة؛ يجب استخدام عملية تغيير الحالة المعتمدة',
+                false
+            );
+            if (self::validateReceiptPaymentStatus($row['payment_status'] ?? null) === 'paid') {
                 throw new InvalidArgumentException('لا يمكن إنشاء صف بحالة مدفوع أو تم صرفه مباشرة؛ يجب استخدام عملية تغيير الحالة المعتمدة');
             }
             $rowId = self::extractExplicitRowId($row);
@@ -342,21 +382,12 @@ class ReceiptRepository {
             if (isset($oldById[$rowId])) {
                 $oldRow = $oldById[$rowId];
                 $savedStatus = self::getRowDisbursementStatus($oldRow);
-                $submittedRawStatus = $row['disbursement_status'] ?? $row['row_status'] ?? null;
-                if ($savedStatus === 'unpaid' && $submittedRawStatus !== null && $submittedRawStatus !== '') {
-                    $validatedSub = self::validateRowDisbursementStatus($submittedRawStatus);
-                    if ($validatedSub === null || $validatedSub === 'paid') {
-                        throw new InvalidArgumentException('لا يمكن تغيير حالة صرف الصف من خلال تعديل الإيصال؛ يجب استخدام عملية تغيير حالة الصرف');
-                    }
-                }
                 if ($savedStatus === 'unpaid') {
-                    foreach (['payout_status', 'status', 'rowPayment'] as $aliasKey) {
-                        if (isset($row[$aliasKey]) && $row[$aliasKey] !== null && $row[$aliasKey] !== ''
-                            && self::validateRowDisbursementStatus($row[$aliasKey]) === 'paid'
-                        ) {
-                            throw new InvalidArgumentException('لا يمكن تغيير حالة صرف الصف من خلال تعديل الإيصال؛ يجب استخدام عملية تغيير حالة الصرف');
-                        }
-                    }
+                    self::assertNoForgedPaidRowStatusAliases(
+                        $row,
+                        'لا يمكن تغيير حالة صرف الصف من خلال تعديل الإيصال؛ يجب استخدام عملية تغيير حالة الصرف',
+                        true
+                    );
                 }
                 $effectiveStatus = $savedStatus;
 
@@ -386,10 +417,11 @@ class ReceiptRepository {
                     }
                 }
             } else {
-                $submittedRawStatus = $row['disbursement_status'] ?? $row['row_status'] ?? $row['payout_status'] ?? $row['status'] ?? $row['rowPayment'] ?? null;
-                if ($submittedRawStatus !== null && self::validateRowDisbursementStatus($submittedRawStatus) === 'paid') {
-                    throw new InvalidArgumentException('لا يمكن إضافة صف جديد بحالة تم صرفه مباشرة؛ يجب استخدام عملية تغيير حالة الصرف');
-                }
+                self::assertNoForgedPaidRowStatusAliases(
+                    $row,
+                    'لا يمكن إضافة صف جديد بحالة تم صرفه مباشرة؛ يجب استخدام عملية تغيير حالة الصرف',
+                    false
+                );
                 $effectiveStatus = 'unpaid';
             }
 

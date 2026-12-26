@@ -1003,4 +1003,103 @@ foreach ([
 }
 $passed += 1;
 
+// ══════════════════════════════════════════════════════════════════════════
+// SCENARIO 38: EDIT-GUARD-17 — Independent validation of all 5 row-status
+// aliases across existing unpaid update, newly added row, and create
+// ══════════════════════════════════════════════════════════════════════════
+$clockValue = '2026-12-28 13:00:00.000';
+[$sDb, $sReceiptRepo, $sTreasuryRepo, $sLedgerRepo, $sOfficeRepo, $sOwnerRepo] = makeWorld($clockValue);
+$sDisb = runTx($sDb, fn() => $sReceiptRepo->transitionRowDisbursementStatus(50, 'r3', 'paid', 'u1', $sTreasuryRepo, $sLedgerRepo, $sOfficeRepo));
+guardAssert($sDisb['code'] === ReceiptRepository::RESULT_OK, 'Scenario 38 setup disburse failed');
+$sSnapReceipts = $sDb->receipts;
+$sSnapT = $sDb->treasury;
+$sSnapL = $sDb->ledger;
+$sSnapLog = count($sDb->mutationLog);
+
+$allAliases = ['disbursement_status', 'row_status', 'payout_status', 'status', 'rowPayment'];
+
+// 38a. Existing unpaid row update: forged 'paid' or 'تم صرفه' via ANY alias must throw even when disbursement_status='unpaid'
+foreach ($allAliases as $alias) {
+    foreach (['paid', 'تم صرفه'] as $forgedVal) {
+        $rows = json_decode($sDb->receipts[50]['rows'], true);
+        $rows[0]['disbursement_status'] = 'unpaid';
+        $rows[0][$alias] = $forgedVal;
+        $threw = false;
+        try {
+            runUpdateFlow($sDb, $sReceiptRepo, $sTreasuryRepo, $sLedgerRepo, $sOfficeRepo, $sOwnerRepo, ['rows' => $rows]);
+        } catch (InvalidArgumentException $e) {
+            $threw = true;
+            if ($sDb->inTransaction()) $sDb->rollBack();
+        }
+        guardAssert($threw, "Scenario 38a: existing unpaid row forged {$alias}={$forgedVal} must throw InvalidArgumentException");
+        guardAssert($sDb->receipts === $sSnapReceipts && count($sDb->mutationLog) === $sSnapLog, "Scenario 38a: zero writes for {$alias}={$forgedVal}");
+    }
+}
+
+// 38a-invalid. Invalid non-empty primary alias ('disbursement_status' / 'row_status') must still throw
+foreach (['disbursement_status', 'row_status'] as $primaryAlias) {
+    $rows = json_decode($sDb->receipts[50]['rows'], true);
+    $rows[0]['disbursement_status'] = 'unpaid';
+    $rows[0][$primaryAlias] = 'bogus_status';
+    $threw = false;
+    try {
+        runUpdateFlow($sDb, $sReceiptRepo, $sTreasuryRepo, $sLedgerRepo, $sOfficeRepo, $sOwnerRepo, ['rows' => $rows]);
+    } catch (InvalidArgumentException $e) {
+        $threw = true;
+        if ($sDb->inTransaction()) $sDb->rollBack();
+    }
+    guardAssert($threw, "Scenario 38a-invalid: invalid {$primaryAlias} must throw InvalidArgumentException");
+    guardAssert($sDb->receipts === $sSnapReceipts && count($sDb->mutationLog) === $sSnapLog, "Scenario 38a-invalid: zero writes for {$primaryAlias}");
+}
+
+// 38b. Newly added row on existing receipt: forged 'paid' via ANY alias must throw even when disbursement_status='unpaid'
+foreach ($allAliases as $alias) {
+    $rows = json_decode($sDb->receipts[50]['rows'], true);
+    $newRow = makeRow('r-new-forged', '199', 'مكتب السلام', 10, 12, 30, 0);
+    $newRow['disbursement_status'] = 'unpaid';
+    $newRow[$alias] = 'paid';
+    $rows[] = $newRow;
+    $threw = false;
+    try {
+        runUpdateFlow($sDb, $sReceiptRepo, $sTreasuryRepo, $sLedgerRepo, $sOfficeRepo, $sOwnerRepo, ['rows' => $rows]);
+    } catch (InvalidArgumentException $e) {
+        $threw = true;
+        if ($sDb->inTransaction()) $sDb->rollBack();
+    }
+    guardAssert($threw, "Scenario 38b: new row forged {$alias}=paid must throw InvalidArgumentException");
+    guardAssert($sDb->receipts === $sSnapReceipts && count($sDb->mutationLog) === $sSnapLog, "Scenario 38b: zero writes for new row {$alias}=paid");
+}
+
+// 38c. New receipt creation (prepareRowsForCreate): forged 'paid' via ANY alias must throw even when disbursement_status='unpaid'
+foreach ($allAliases as $alias) {
+    $createRow = makeRow('r-create-forged', '201', 'مكتب السلام', 10, 15, 40, 0);
+    $createRow['disbursement_status'] = 'unpaid';
+    $createRow[$alias] = 'paid';
+    $threw = false;
+    try {
+        ReceiptRepository::prepareRowsForCreate([$createRow]);
+    } catch (InvalidArgumentException $e) {
+        $threw = true;
+    }
+    guardAssert($threw, "Scenario 38c: create forged {$alias}=paid must throw InvalidArgumentException");
+}
+
+// 38d. Legitimate unpaid rows (including legacy rowPayment='pending'), new unpaid row, and unchanged disbursed row still succeed
+$legitCreate = makeRow('r-create-ok', '202', 'مكتب السلام', 10, 15, 40, 0);
+$legitCreate['rowPayment'] = 'pending';
+$preparedCreate = ReceiptRepository::prepareRowsForCreate([$legitCreate]);
+guardAssert($preparedCreate[0]['disbursement_status'] === 'unpaid', 'Scenario 38d: legitimate create row stays unpaid');
+
+$okRows = json_decode($sDb->receipts[50]['rows'], true);
+$okRows[0]['rowPayment'] = 'pending';
+$okRows[1]['weight'] = 23;
+$okRows[] = makeRow('r-new-ok', '203', 'مكتب السلام', 10, 12, 30, 0);
+$r38Ok = runUpdateFlow($sDb, $sReceiptRepo, $sTreasuryRepo, $sLedgerRepo, $sOfficeRepo, $sOwnerRepo, ['rows' => $okRows]);
+guardAssert($r38Ok['code'] === ReceiptRepository::RESULT_OK, 'Scenario 38d: legitimate update with unpaid + new row + unchanged disbursed row succeeds');
+$saved38 = json_decode($sDb->receipts[50]['rows'], true);
+$saved38R3 = array_values(array_filter($saved38, fn($r) => $r['row_id'] === 'r3'))[0];
+guardAssert($saved38R3['disbursement_status'] === 'paid', 'Scenario 38d: disbursed row r3 stays paid');
+guardAssert($sDb->treasury === $sSnapT && $sDb->ledger === $sSnapL, 'Scenario 38d: movements byte-for-byte identical');
+$passed += 1;
+
 echo "PASS: {$passed} scenario groups verified\n";
