@@ -551,6 +551,18 @@ test('6. End-to-end Dashboard rendering updates "إجمالي المحصل من 
     let payload = { ok: true, success: true, data: [] };
     if (u.includes('/auth/login.php')) {
       payload = { ok: true, success: true, data: { username: 'admin' } };
+    } else if (u.includes('/stats/dashboard-summary.php')) {
+      payload = {
+        ok: true,
+        success: true,
+        data: {
+          total_card_payouts_cents: 150000,    // 1500.00 EGP
+          office_collections_cents: 260000,    // 2600.00 EGP
+          expenses_and_salaries_cents: 4000,   // 40.00 EGP
+          pending_amounts_cents: 0,
+        },
+        meta: { from_date: null, to_date: null, unit: 'cents' },
+      };
     } else if (u.includes('/receipts')) {
       payload = { ok: true, success: true, data: apiReceipts };
     } else if (u.includes('/treasury')) {
@@ -575,13 +587,16 @@ test('6. End-to-end Dashboard rendering updates "إجمالي المحصل من 
 
   const statsHtml = elementsById.get('dashboardStatsGrid').innerHTML;
   assert.ok(statsHtml.includes('إجمالي المحصل من المكاتب'), 'Dashboard card label must be rendered');
-  assert.ok(statsHtml.includes('2600.00'), 'Disbursed row office credit (2600.00) must be rendered');
-  assert.ok(statsHtml.includes('5000.00'), 'Other metric (إجمالي صرف الكارتات = 5000.00) must be preserved');
+  assert.ok(statsHtml.includes('2600.00'), 'Office collections from Phase 1 API (2600.00) must be rendered');
+  assert.ok(statsHtml.includes('1500.00'), 'Card payouts from Phase 1 API (1500.00) must be rendered');
+  assert.ok(statsHtml.includes('40.00'), 'Expenses and salaries from Phase 1 API (40.00) must be rendered');
 
-  // Verify net profit calculation remains intact: sarf (100 + 50 = 150) - expense (40) = 110.00
+  // Phase 2 Net Profit formula: 2600.00 - (1500.00 + 40.00) = 1060.00 EGP
+  assert.ok(statsHtml.includes('1060.00'), 'Phase 2 net profit card (1060.00) must be rendered');
+
+  // Legacy exported helper remains available for backward compatibility
   const profit = calculateDashboardNetProfit(apiReceipts, apiTreasury);
   assert.equal(profit.totalSarfCents, 15000);
   assert.equal(profit.totalExpenseCents, 4000);
   assert.equal(profit.netProfitCents, 11000);
-  assert.ok(statsHtml.includes('110.00'), 'Net profit card (110.00) must be preserved');
 });

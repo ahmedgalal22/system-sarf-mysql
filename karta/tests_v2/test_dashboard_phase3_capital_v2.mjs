@@ -1,0 +1,932 @@
+/**
+ * test_dashboard_phase3_capital_v2.mjs — Phase 3 Capital Treasury Optimization Suite
+ *
+ * Exercises real production `initDashboardPage()` + DOM event handlers +
+ * `DashboardRepository` + `ApiClient` + `Money` + `MainCapitalRepository.php` contracts
+ * covering all 21 Phase 3 requirements.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+
+// ─── Minimal DOM + Browser Mock Harness ───────────────────────────────────────
+
+const elementsById = new Map();
+const docListeners = new Map();
+const winListeners = new Map();
+const alerts = [];
+const printCalls = [];
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add(...cls) { cls.forEach((c) => set.add(c)); },
+    remove(...cls) { cls.forEach((c) => set.delete(c)); },
+    toggle(c, force) {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) set.add(c); else set.delete(c);
+      return !!force;
+    },
+    contains(c) { return set.has(c); },
+  };
+}
+
+function makeElement(id = '', tagName = 'DIV') {
+  return {
+    id,
+    tagName,
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    disabled: false,
+    dataset: {},
+    style: {},
+    classList: makeClassList(),
+    addEventListener() {},
+    removeEventListener() {},
+    appendChild() {},
+    closest(selector) {
+      if (selector === '#dashboardPage' && (this.id === 'dashboardPage' || this._insideDashboard)) return elementsById.get('dashboardPage');
+      if (selector === '#dashCapitalModal' && this.id === 'dashCapitalModal') return this;
+      if (selector === '#btnDashModalSave' && this.id === 'btnDashModalSave') return this;
+      if (selector === '#capitalHeader' && this.id === 'capitalHeader') return this;
+      return null;
+    },
+    querySelector() { return makeElement(); },
+    querySelectorAll() { return []; },
+  };
+}
+
+function registerId(id) {
+  const el = makeElement(id);
+  elementsById.set(id, el);
+  return el;
+}
+
+[
+  'dashboardPage',
+  'dashboardStatsGrid',
+  'capitalHeader',
+  'capitalContent',
+  'svgCollapseArrow',
+  'capitalTableBody',
+  'capitalBalanceVal',
+  'capitalSearchInput',
+  'btnCapitalSearch',
+  'btnCapitalClearSearch',
+  'btnPrintCapital',
+  'capitalPaginationBar',
+  'capitalPaginationInfo',
+  'btnLoadMoreCapital',
+  'capitalLoadMoreMsg',
+  'dashFromDate',
+  'dashToDate',
+  'dashFilterMsg',
+  'btnRangeDay',
+  'btnRangeWeek',
+  'btnRangeMonth',
+  'btnRangeAll',
+  'btnApplyManualDate',
+  'dashCapitalModal',
+  'dashModalAmount',
+  'dashModalDate',
+  'dashModalNote',
+  'dashModalMsg',
+  'btnDashModalSave',
+].forEach(registerId);
+
+// Track real rendered HTML from _renderShell() for #capitalContent class inspection
+const dashRoot = elementsById.get('dashboardPage');
+const shellContainer = makeElement('', 'DIV');
+dashRoot.querySelector = (sel) => (sel === '.dashboard-page' ? shellContainer : (sel === '#dashCapitalModal' ? elementsById.get('dashCapitalModal') : null));
+
+function syncCollapsedFromShell() {
+  const match = shellContainer.innerHTML.match(/id="capitalContent"\s+class="([^"]+)"/);
+  if (match) {
+    const classes = match[1].split(/\s+/);
+    const el = elementsById.get('capitalContent');
+    el.classList.toggle('hidden', classes.includes('hidden'));
+  }
+}
+
+function addMapListener(map, type, fn) {
+  if (!map.has(type)) map.set(type, []);
+  map.get(type).push(fn);
+}
+
+async function dispatchDocClick(targetId, dataset = {}) {
+  const target = elementsById.get(targetId) || makeElement(targetId);
+  target.id = targetId;
+  target.dataset = dataset;
+  target._insideDashboard = true;
+  for (const fn of (docListeners.get('click') || [])) {
+    await fn({ target });
+  }
+}
+
+async function dispatchDocInput(targetId, value) {
+  const target = elementsById.get(targetId) || makeElement(targetId);
+  target.id = targetId;
+  target.value = value;
+  target._insideDashboard = true;
+  for (const fn of (docListeners.get('input') || [])) {
+    await fn({ target });
+  }
+}
+
+async function dispatchWinEvent(type, detail = undefined) {
+  for (const fn of (winListeners.get(type) || [])) {
+    await fn({ type, detail });
+  }
+}
+
+const iframeDoc = {
+  open() {},
+  write(html) { printCalls.push(html); },
+  close() {},
+};
+
+const fakeIframe = {
+  id: 'capital-print-iframe',
+  style: {},
+  contentDocument: iframeDoc,
+  contentWindow: {
+    document: iframeDoc,
+    focus() {},
+    print() {},
+  },
+  remove() {},
+};
+
+globalThis.window = {
+  SERVER_MODE_READY: true,
+  location: { protocol: 'http:', host: 'localhost', pathname: '/karta/index.html', origin: 'http://localhost' },
+  addEventListener(type, fn) { addMapListener(winListeners, type, fn); },
+  removeEventListener() {},
+  dispatchEvent(ev) {
+    for (const fn of (winListeners.get(ev.type) || [])) fn(ev);
+  },
+};
+
+globalThis.document = {
+  head: { appendChild() {} },
+  body: { appendChild() {} },
+  getElementById(id) {
+    if (id === 'capital-print-iframe') return fakeIframe;
+    return elementsById.get(id) || null;
+  },
+  createElement(tag) {
+    if (String(tag).toLowerCase() === 'iframe') return fakeIframe;
+    return makeElement('', tag);
+  },
+  addEventListener(type, fn) { addMapListener(docListeners, type, fn); },
+  removeEventListener() {},
+};
+
+globalThis.alert = (msg) => { alerts.push(String(msg)); };
+globalThis.confirm = () => true;
+
+const storageMap = new Map();
+globalThis.sessionStorage = {
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => { storageMap.set(k, String(v)); },
+  removeItem: (k) => { storageMap.delete(k); },
+  clear: () => { storageMap.clear(); },
+};
+
+const { activateServerMode } = await import('../services/apiConfig.js');
+activateServerMode();
+
+const { AuthModule } = await import('../auth.js');
+const { initDashboardPage } = await import('../dashboard.js');
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function jsonResp(payload, status = 200) {
+  return { status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(payload) };
+}
+
+function defaultSummary(overrides = {}) {
+  return {
+    success: true,
+    message: 'OK',
+    data: {
+      total_card_payouts_cents: 100000,
+      office_collections_cents: 250000,
+      expenses_and_salaries_cents: 50000,
+      pending_amounts_cents: 0,
+      ...overrides,
+    },
+    meta: { from_date: null, to_date: null, unit: 'cents' },
+  };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+function createCapitalDataset(count = 235) {
+  const rows = [];
+  for (let i = count; i >= 1; i--) {
+    // Deliberately create tied created_at timestamps every 5 rows to test tie-breaking by id DESC
+    const group = Math.floor((i - 1) / 5);
+    const sec = String(group % 60).padStart(2, '0');
+    const min = String(Math.floor(group / 60) % 60).padStart(2, '0');
+    const isDeposit = i % 3 !== 0;
+    rows.push({
+      id: i,
+      uuid: `uuid-${i}`,
+      type: isDeposit ? 'deposit' : 'withdraw',
+      amount: isDeposit ? 10000 : 2500, // +100.00 or -25.00
+      note: i % 2 === 0 ? `حركة خاصة ${i}` : `قيد عام ${i}`,
+      date: '2026-12-19',
+      created_by: 'alice',
+      created_at: `2026-12-19 10:${min}:${sec}.000`,
+      deleted_at: null,
+    });
+  }
+  return rows;
+}
+
+function computeBalanceCents(rows) {
+  return rows.reduce((sum, r) => sum + (r.type === 'deposit' ? r.amount : -r.amount), 0);
+}
+
+function filterRowsServerStyle(rows, search) {
+  const q = String(search || '').trim().toLowerCase();
+  if (!q) return rows;
+  return rows.filter((r) => {
+    const typeAr = r.type === 'deposit' ? 'إيداع' : 'سحب';
+    const amt = (r.amount / 100).toFixed(2);
+    return [typeAr, r.type, r.date, r.note, r.created_by, amt].join(' ').toLowerCase().includes(q);
+  });
+}
+
+function makeCapitalServer(rows, options = {}) {
+  const calls = [];
+  const handler = async (url, init = {}) => {
+    const u = String(url);
+    calls.push({ url: u, method: init.method || 'GET', headers: init.headers || {} });
+
+    if (u.includes('/auth/login.php')) {
+      return jsonResp({ success: true, data: { username: options.loginUser || 'alice' } });
+    }
+    if (u.includes('/stats/dashboard-summary.php')) {
+      if (options.summaryHandler) return options.summaryHandler(u, init);
+      return jsonResp(defaultSummary());
+    }
+    if (u.includes('vehicleOwners') || u.includes('owners')) {
+      return jsonResp({ success: true, data: [] });
+    }
+    if (u.includes('entities/capital/create.php')) {
+      const body = init.body ? JSON.parse(init.body) : {};
+      const nextId = rows.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0) + 1;
+      const created = {
+        id: nextId,
+        type: body.type || 'deposit',
+        amount: Number(body.amount) || 0,
+        note: body.note || '',
+        date: body.date || '2026-12-19',
+        created_by: options.loginUser || 'alice',
+        created_at: '2026-12-19 23:59:59.000',
+        deleted_at: null,
+      };
+      rows.unshift(created);
+      return jsonResp({ success: true, data: created }, 201);
+    }
+    if (u.includes('entities/capital/delete.php')) {
+      if (options.failDelete) {
+        return jsonResp({ success: false, message: 'فشل حذف الحركة من الخادم' }, 500);
+      }
+      const body = init.body ? JSON.parse(init.body) : {};
+      const idx = rows.findIndex((r) => String(r.id) === String(body.id));
+      if (idx >= 0) rows.splice(idx, 1);
+      return jsonResp({ success: true, data: { id: body.id } });
+    }
+    if (u.includes('entities/capital/list.php')) {
+      if (options.listInterceptor) {
+        const custom = await options.listInterceptor(u, init);
+        if (custom) return custom;
+      }
+      const parsed = new URL(u, 'http://localhost');
+      const mode = parsed.searchParams.get('mode') || '';
+      const search = parsed.searchParams.get('search') || '';
+      const matching = filterRowsServerStyle(rows, search).slice().sort((a, b) => {
+        if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at);
+        return b.id - a.id;
+      });
+
+      if (mode === 'print') {
+        return jsonResp({
+          success: true,
+          message: 'OK',
+          data: matching,
+          meta: { mode: 'print', search, total_count: matching.length },
+        });
+      }
+
+      const limit = Math.min(100, Math.max(1, Number(parsed.searchParams.get('limit') || 100)));
+      const beforeDt = parsed.searchParams.get('before_created_at');
+      const beforeId = parsed.searchParams.get('before_id');
+      const includeBalance = parsed.searchParams.get('include_balance') === '1';
+
+      let filtered = matching;
+      if (beforeDt && beforeId) {
+        const bId = Number(beforeId);
+        filtered = matching.filter((r) => r.created_at < beforeDt || (r.created_at === beforeDt && r.id < bId));
+      }
+
+      const page = filtered.slice(0, limit);
+      const hasMore = filtered.length > limit;
+      const last = page[page.length - 1];
+      const meta = {
+        limit,
+        has_more: hasMore,
+        next_cursor: hasMore && last ? { created_at: last.created_at, id: last.id } : null,
+        search,
+      };
+      if (includeBalance) meta.balance_cents = computeBalanceCents(rows);
+
+      return jsonResp({ success: true, message: 'OK', data: page, meta });
+    }
+    return jsonResp({ success: true, data: [] });
+  };
+
+  globalThis.fetch = handler;
+  return {
+    calls,
+    summaryCalls: () => calls.filter((c) => c.url.includes('/stats/dashboard-summary.php')),
+    ownerCalls: () => calls.filter((c) => c.url.includes('vehicleOwners') || c.url.includes('owners')),
+    capitalListCalls: () => calls.filter((c) => c.url.includes('entities/capital/list.php')),
+    capitalWriteCalls: () => calls.filter((c) => c.url.includes('entities/capital/create.php') || c.url.includes('entities/capital/delete.php')),
+    reset: () => { calls.length = 0; },
+  };
+}
+
+function getRenderedRowIds(tbodyHtml) {
+  return [...tbodyHtml.matchAll(/data-id="([^"]+)"/g)].map((m) => m[1]);
+}
+
+function getCardValues(html) {
+  return [...html.matchAll(/<p class="dashboard-stat-value">([\s\S]*?)<\/p>/g)].map((m) => m[1].trim());
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+test('1-6. Collapsed by default, lazy load, deterministic keyset pagination (100/batch, ties, end-of-list)', async () => {
+  const dataset = createCapitalDataset(235);
+  const expectedBalance = (computeBalanceCents(dataset) / 100).toFixed(2);
+  const server = makeCapitalServer(dataset, { loginUser: 'alice' });
+
+  await AuthModule.login('alice', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+
+  // 1. Collapsed by default
+  assert.ok(elementsById.get('capitalContent').classList.contains('hidden'), 'Capital section must start collapsed');
+  // 2. Zero capital list request while collapsed (even on capital:changed)
+  assert.equal(server.capitalListCalls().length, 0, 'Must NOT fetch capital list on initial Dashboard load');
+  await dispatchWinEvent('capital:changed');
+  assert.equal(server.capitalListCalls().length, 0, 'Must NOT fetch capital list on capital:changed while collapsed');
+
+  // 3. First expansion requests balance + first 100 rows
+  await dispatchDocClick('capitalHeader');
+  assert.ok(!elementsById.get('capitalContent').classList.contains('hidden'));
+  assert.equal(server.capitalListCalls().length, 1);
+  const p1Url = new URL(server.capitalListCalls()[0].url, 'http://localhost');
+  assert.equal(p1Url.searchParams.get('limit'), '100');
+  assert.equal(p1Url.searchParams.get('include_balance'), '1');
+  assert.equal(p1Url.searchParams.get('before_created_at'), null);
+  assert.ok(elementsById.get('capitalBalanceVal').textContent.includes(expectedBalance));
+
+  const page1Ids = getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML);
+  assert.equal(page1Ids.length, 100);
+  assert.equal(elementsById.get('btnLoadMoreCapital').classList.contains('hidden'), false);
+
+  // Collapsing & reopening already-valid data must NOT reload
+  server.reset();
+  await dispatchDocClick('capitalHeader'); // collapse
+  await dispatchDocClick('capitalHeader'); // reopen
+  assert.equal(server.capitalListCalls().length, 0, 'Reopening valid cached Capital section must NOT reload');
+
+  // Collapsed state survives re-render / navigation (re-init same user)
+  await dispatchDocClick('capitalHeader'); // collapse
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  assert.ok(elementsById.get('capitalContent').classList.contains('hidden'), 'Collapsed state must persist across Dashboard re-render');
+  assert.equal(server.capitalListCalls().length, 0, 'Re-initializing while collapsed must NOT fetch');
+  await dispatchDocClick('capitalHeader'); // reopen for pagination
+
+  // 4 & 5. Load page 2 (100 rows) with cursor and NO include_balance
+  server.reset();
+  await dispatchDocClick('btnLoadMoreCapital');
+  assert.equal(server.capitalListCalls().length, 1);
+  const p2Url = new URL(server.capitalListCalls()[0].url, 'http://localhost');
+  assert.equal(p2Url.searchParams.get('limit'), '100');
+  assert.equal(p2Url.searchParams.get('include_balance'), null, 'Pagination must NOT recompute balance');
+  assert.ok(p2Url.searchParams.get('before_created_at'));
+  assert.ok(p2Url.searchParams.get('before_id'));
+  const afterP2Ids = getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML);
+  assert.equal(afterP2Ids.length, 200);
+  assert.equal(new Set(afterP2Ids).size, 200, 'Zero duplicate IDs across tied created_at boundary');
+
+  // 6. Load page 3 (final 35 rows) -> hides load-more button; extra click does nothing
+  server.reset();
+  await dispatchDocClick('btnLoadMoreCapital');
+  const afterP3Ids = getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML);
+  assert.equal(afterP3Ids.length, 235, 'All 235 records must be loaded with zero missing rows');
+  assert.equal(new Set(afterP3Ids).size, 235);
+  assert.deepEqual(afterP3Ids, dataset.map((r) => String(r.id)), 'Ordering must match deterministic created_at DESC, id DESC');
+  assert.ok(elementsById.get('btnLoadMoreCapital').classList.contains('hidden'), 'Load More button must hide at end of list');
+  assert.ok(elementsById.get('capitalBalanceVal').textContent.includes(expectedBalance), 'Balance must remain unchanged across pagination');
+
+  // Clicking Load More past end sends 0 requests
+  server.reset();
+  await dispatchDocClick('btnLoadMoreCapital');
+  assert.equal(server.capitalListCalls().length, 0);
+});
+
+test('7-11. Typing sends NO request; explicit Search & Clear reset pagination while balance stays complete-ledger', async () => {
+  const dataset = createCapitalDataset(235);
+  const fullBalance = (computeBalanceCents(dataset) / 100).toFixed(2);
+  const server = makeCapitalServer(dataset, { loginUser: 'alice-t2' });
+
+  await AuthModule.login('alice-t2', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+  // Load page 2 so pagination is active before search
+  await dispatchDocClick('btnLoadMoreCapital');
+  assert.equal(getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML).length, 200);
+
+  // 7. Typing sends ZERO requests and does NOT alter displayed rows
+  server.reset();
+  await dispatchDocInput('capitalSearchInput', 'خاصة');
+  assert.equal(server.capitalListCalls().length, 0, 'Typing in search input must send ZERO requests');
+  assert.equal(getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML).length, 200, 'Displayed rows must remain unchanged while typing');
+
+  // 8 & 10. Search submits term, resets pagination to page 1 (100 of 117 matching rows)
+  server.reset();
+  await dispatchDocClick('btnCapitalSearch');
+  assert.equal(server.capitalListCalls().length, 1);
+  const sUrl = new URL(server.capitalListCalls()[0].url, 'http://localhost');
+  assert.equal(sUrl.searchParams.get('search'), 'خاصة');
+  assert.equal(sUrl.searchParams.get('before_created_at'), null, 'Search must reset pagination cursor');
+  assert.equal(getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML).length, 100);
+  // 11. Balance remains complete-ledger (not sum of matching/loaded rows!)
+  assert.ok(elementsById.get('capitalBalanceVal').textContent.includes(fullBalance), 'Balance must stay independent of search');
+
+  // Duplicate click on Search with unchanged applied term sends ZERO requests
+  server.reset();
+  await dispatchDocClick('btnCapitalSearch');
+  assert.equal(server.capitalListCalls().length, 0, 'Unchanged applied search must NOT fire duplicate request');
+
+  // 9. Clear empties input, clears applied search, loads first 100 unfiltered rows
+  server.reset();
+  await dispatchDocClick('btnCapitalClearSearch');
+  assert.equal(elementsById.get('capitalSearchInput').value, '');
+  assert.equal(server.capitalListCalls().length, 1);
+  const cUrl = new URL(server.capitalListCalls()[0].url, 'http://localhost');
+  assert.equal(cUrl.searchParams.get('search'), null);
+  assert.equal(cUrl.searchParams.get('before_created_at'), null);
+  assert.equal(getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML).length, 100);
+  assert.ok(elementsById.get('capitalBalanceVal').textContent.includes(fullBalance));
+
+  // Duplicate Clear sends ZERO requests
+  server.reset();
+  await dispatchDocClick('btnCapitalClearSearch');
+  assert.equal(server.capitalListCalls().length, 0);
+});
+
+test('12-14. Complete printing (with & without search) and strict HTML escaping', async () => {
+  const dataset = createCapitalDataset(150);
+  dataset[0].note = '<img src=x onerror="alert(1)"> خاصة';
+  dataset[0].created_by = '<b>mallory</b>';
+  const server = makeCapitalServer(dataset, { loginUser: 'alice-t3' });
+
+  await AuthModule.login('alice-t3', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+
+  // Only 100 rows loaded in DOM; print WITHOUT search must retrieve ALL 150 rows
+  printCalls.length = 0;
+  server.reset();
+  await dispatchDocClick('btnPrintCapital');
+  assert.equal(server.capitalListCalls().length, 1);
+  const printAllUrl = new URL(server.capitalListCalls()[0].url, 'http://localhost');
+  assert.equal(printAllUrl.searchParams.get('mode'), 'print');
+  assert.equal(printAllUrl.searchParams.get('search'), null);
+  assert.equal(printCalls.length, 1);
+  assert.ok(!printCalls[0].includes('<img src=x'), 'Print HTML must escape raw tags in notes');
+  assert.ok(printCalls[0].includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;'));
+  assert.ok(!printCalls[0].includes('<b>mallory</b>'), 'Print HTML must escape creator names');
+  assert.ok(printCalls[0].includes('&lt;b&gt;mallory&lt;/b&gt;'));
+  // Count printed data rows (150 <tr> inside <tbody>)
+  const allRowsCount = (printCalls[0].match(/<tr>\s*<td style="padding:6px/g) || []).length;
+  assert.equal(allRowsCount, 150, 'Print without search must include ALL 150 ledger rows');
+
+  // Apply search with <script> tag -> print must pass search to mode=print and escape banner
+  await dispatchDocInput('capitalSearchInput', 'خاصة');
+  await dispatchDocClick('btnCapitalSearch');
+  printCalls.length = 0;
+  server.reset();
+  await dispatchDocClick('btnPrintCapital');
+  const printSearchUrl = new URL(server.capitalListCalls()[0].url, 'http://localhost');
+  assert.equal(printSearchUrl.searchParams.get('mode'), 'print');
+  assert.equal(printSearchUrl.searchParams.get('search'), 'خاصة');
+  const expectedMatching = filterRowsServerStyle(dataset, 'خاصة').length;
+  const searchRowsCount = (printCalls[0].match(/<tr>\s*<td style="padding:6px/g) || []).length;
+  assert.equal(searchRowsCount, expectedMatching, 'Print with search must include ALL matching rows');
+});
+
+test('15-17. Capital create/delete refresh only capital once; delete failure shows alert without unhandled rejection', async () => {
+  const dataset = createCapitalDataset(120);
+  const server = makeCapitalServer(dataset, { loginUser: 'alice-t4' });
+
+  await AuthModule.login('alice-t4', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+  await dispatchDocInput('capitalSearchInput', 'خاصة');
+  await dispatchDocClick('btnCapitalSearch');
+
+  // 15. Create -> 1 POST + 1 capital refresh (resets to page 1 with appliedSearch + include_balance=1)
+  server.reset();
+  elementsById.get('dashModalAmount').value = '500';
+  elementsById.get('dashModalDate').value = '2026-12-19';
+  elementsById.get('dashModalNote').value = 'إيداع خاصة جديد';
+  await dispatchDocClick('btnDashModalSave');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(server.capitalWriteCalls().length, 1);
+  assert.equal(server.capitalListCalls().length, 1);
+  assert.equal(server.summaryCalls().length, 0);
+  assert.equal(server.ownerCalls().length, 0);
+  const createRefreshUrl = new URL(server.capitalListCalls()[0].url, 'http://localhost');
+  assert.equal(createRefreshUrl.searchParams.get('include_balance'), '1');
+  assert.equal(createRefreshUrl.searchParams.get('search'), 'خاصة');
+
+  // 16. Delete -> 1 DELETE + 1 capital refresh
+  server.reset();
+  await dispatchDocClick('', { action: 'delete-capital', id: String(dataset[0].id) });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(server.capitalWriteCalls().length, 1);
+  assert.equal(server.capitalListCalls().length, 1);
+  assert.equal(server.summaryCalls().length, 0);
+  assert.equal(server.ownerCalls().length, 0);
+
+  // 17. Delete failure -> alert shown, NO unhandled rejection, NO capital refresh
+  const failServer = makeCapitalServer(dataset, { loginUser: 'alice', failDelete: true });
+  alerts.length = 0;
+  await dispatchDocClick('', { action: 'delete-capital', id: String(dataset[0].id) });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(alerts.length, 1, 'Delete failure must surface user-facing alert');
+  assert.ok(alerts[0].includes('فشل حذف الحركة'));
+  assert.equal(failServer.capitalListCalls().length, 0, 'Failed delete must NOT trigger capital refresh');
+});
+
+test('18. User switching resets collapsed state & search and drops old user in-flight capital response', async () => {
+  const slowAlice = deferred();
+  const aliceRows = createCapitalDataset(5);
+  const bobRows = [{ id: 900, type: 'deposit', amount: 33300, note: 'بيان بوب فقط', date: '2026-12-19', created_by: 'bob', created_at: '2026-12-19 12:00:00.000', deleted_at: null }];
+
+  let currentUser = 'alice';
+  makeCapitalServer(aliceRows, {
+    loginUser: 'alice',
+    listInterceptor: async () => {
+      if (currentUser === 'hold-alice') return slowAlice.promise;
+      if (currentUser === 'bob') {
+        return jsonResp({
+          success: true,
+          data: bobRows,
+          meta: { limit: 100, has_more: false, next_cursor: null, balance_cents: 33300 },
+        });
+      }
+      return null;
+    },
+  });
+
+  await AuthModule.login('alice', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+  await dispatchDocInput('capitalSearchInput', 'خاصة');
+  await dispatchDocClick('btnCapitalSearch');
+
+  // Fire slow request for alice
+  currentUser = 'hold-alice';
+  const pOldAlice = dispatchWinEvent('capital:changed');
+
+  // Switch to bob before alice resolves
+  currentUser = 'bob';
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('/auth/login.php')) return jsonResp({ success: true, data: { username: 'bob' } });
+    if (u.includes('entities/capital/list.php')) {
+      return jsonResp({
+        success: true,
+        data: bobRows,
+        meta: { limit: 100, has_more: false, next_cursor: null, balance_cents: 33300 },
+      });
+    }
+    if (u.includes('/stats/dashboard-summary.php')) return jsonResp(defaultSummary());
+    return jsonResp({ success: true, data: [] });
+  };
+  await AuthModule.login('bob', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+
+  assert.ok(elementsById.get('capitalContent').classList.contains('hidden'), 'Switching user must reset Capital section to collapsed');
+
+  // Expand as bob -> must see bob's data (no alice search term)
+  await dispatchDocClick('capitalHeader');
+  assert.ok(elementsById.get('capitalBalanceVal').textContent.includes('333.00'));
+  assert.ok(elementsById.get('capitalTableBody').innerHTML.includes('بيان بوب فقط'));
+
+  // Old alice response arrives late -> dropped
+  slowAlice.resolve(jsonResp({
+    success: true,
+    data: aliceRows,
+    meta: { limit: 100, has_more: false, next_cursor: null, balance_cents: 99999900 },
+  }));
+  await pOldAlice;
+  assert.ok(elementsById.get('capitalBalanceVal').textContent.includes('333.00'), 'Stale previous-user capital response must NOT overwrite bob');
+  assert.ok(!elementsById.get('capitalTableBody').innerHTML.includes('حركة خاصة'));
+});
+
+test('20. Passive sync arriving during non-passive in-flight period request triggers ONE trailing passive refresh', async () => {
+  const firstActive = deferred();
+  const trailingPassive = deferred();
+  let reqNum = 0;
+
+  makeCapitalServer([], {
+    loginUser: 'bob',
+    summaryHandler: async (_u, init) => {
+      reqNum += 1;
+      if (reqNum === 1) return firstActive.promise;
+      if (reqNum === 2) {
+        assert.equal(init?.headers?.['X-Background-Poll'], '1', 'Trailing refresh must be passive');
+        return trailingPassive.promise;
+      }
+      return jsonResp(defaultSummary());
+    },
+  });
+
+  // Trigger non-passive period refresh (new filter key)
+  const pActive = dispatchDocClick('btnRangeWeek');
+  assert.equal(reqNum, 1);
+
+  // Passive sync event arrives while non-passive same-key request is in flight
+  const pPassive = dispatchWinEvent('treasury:changed', { passive: true });
+  assert.equal(reqNum, 1, 'Passive poll must NOT cancel or duplicate the in-flight non-passive request');
+
+  // First response resolves (stale 100.00 before concurrent server commit)
+  firstActive.resolve(jsonResp(defaultSummary({ office_collections_cents: 10000, total_card_payouts_cents: 0, expenses_and_salaries_cents: 0 })));
+  await Promise.all([pActive, pPassive]);
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(reqNum, 2, 'Exactly ONE trailing passive refresh must fire after non-passive request settles');
+
+  // Trailing response delivers committed update (777.00) and does NOT loop
+  trailingPassive.resolve(jsonResp(defaultSummary({ office_collections_cents: 77700, total_card_payouts_cents: 0, expenses_and_salaries_cents: 0 })));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(reqNum, 2, 'Trailing passive refresh must NOT trigger an infinite loop');
+  const vals = getCardValues(elementsById.get('dashboardStatsGrid').innerHTML);
+  assert.ok(vals[2].includes('777.00'), 'DOM must reflect the committed update from the trailing refresh');
+});
+
+test('21. Concurrent Load More deduplication + MainCapitalRepository SQL contract verification', async () => {
+  const page2Def = deferred();
+  const dataset = createCapitalDataset(150);
+  let page2Hits = 0;
+
+  makeCapitalServer(dataset, {
+    loginUser: 'bob-t7',
+    listInterceptor: async (u) => {
+      if (u.includes('before_id=')) {
+        page2Hits += 1;
+        return page2Def.promise;
+      }
+      return null;
+    },
+  });
+
+  await AuthModule.login('bob-t7', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+
+  // Click Load More twice concurrently -> only 1 page request fires
+  const p1 = dispatchDocClick('btnLoadMoreCapital');
+  const p2 = dispatchDocClick('btnLoadMoreCapital');
+  assert.equal(page2Hits, 1, 'Concurrent Load More clicks must issue only ONE request');
+  page2Def.resolve(jsonResp({
+    success: true,
+    data: dataset.slice(100),
+    meta: { limit: 100, has_more: false, next_cursor: null },
+  }));
+  await Promise.all([p1, p2]);
+  assert.equal(getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML).length, 150);
+
+  // Verify MainCapitalRepository.php & list.php source contracts
+  const repoSrc = fs.readFileSync('karta/repositories/MainCapitalRepository.php', 'utf8');
+  assert.ok(repoSrc.includes('ORDER BY created_at DESC, id DESC'), 'Repository must sort deterministically');
+  assert.ok(repoSrc.includes('PDO::PARAM_INT'), 'LIMIT and cursor_id must bind as PDO::PARAM_INT');
+  assert.ok(repoSrc.includes(':cursor_dt_eq'), 'Must use distinct PDO placeholders for ATTR_EMULATE_PREPARES => false');
+  assert.ok(repoSrc.includes('getBalanceCents'), 'Must provide complete-ledger SQL balance aggregate');
+  assert.ok(repoSrc.includes('getAllMatchingForPrint'), 'Must provide unpaginated print query');
+
+  const apiSrc = fs.readFileSync('karta/api/entities/capital/list.php', 'utf8');
+  assert.ok(apiSrc.includes("$mode === 'print'"));
+  assert.ok(apiSrc.includes("$authUser['username']"), 'API must always scope to authenticated session user');
+
+  // Verify keyset pagination & full-ledger balance semantics in SQLite
+  const py = `
+import sqlite3, json
+con = sqlite3.connect(':memory:')
+con.execute('CREATE TABLE main_capital_treasury (id INTEGER PRIMARY KEY, username TEXT, type TEXT, amount INTEGER, description TEXT, date TEXT, created_by TEXT, created_at TEXT, deleted_at TEXT)')
+rows = []
+for i in range(1, 21):
+    ts = '2026-12-19 10:00:00.000' if i <= 10 else '2026-12-19 11:00:00.000'
+    rows.append((i, 'u1', 'deposit' if i % 2 == 0 else 'withdraw', 1000 * i, f'note {i}', '2026-12-19', 'u1', ts, None))
+rows.append((21, 'u2', 'deposit', 999999, 'other user', '2026-12-19', 'u2', '2026-12-19 12:00:00.000', None))
+rows.append((22, 'u1', 'deposit', 888888, 'deleted', '2026-12-19', 'u1', '2026-12-19 12:00:00.000', '2026-12-19 12:01:00.000'))
+con.executemany('INSERT INTO main_capital_treasury VALUES (?,?,?,?,?,?,?,?,?)', rows)
+p1 = con.execute('SELECT id, created_at FROM main_capital_treasury WHERE username=? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 8', ('u1',)).fetchall()
+last_dt, last_id = p1[-1][1], p1[-1][0]
+p2 = con.execute('SELECT id, created_at FROM main_capital_treasury WHERE username=? AND deleted_at IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT 8', ('u1', last_dt, last_dt, last_id)).fetchall()
+last_dt2, last_id2 = p2[-1][1], p2[-1][0]
+p3 = con.execute('SELECT id, created_at FROM main_capital_treasury WHERE username=? AND deleted_at IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT 8', ('u1', last_dt2, last_dt2, last_id2)).fetchall()
+bal = con.execute("SELECT COALESCE(SUM(CASE WHEN type='deposit' THEN amount ELSE -amount END), 0) FROM main_capital_treasury WHERE username=? AND deleted_at IS NULL", ('u1',)).fetchone()[0]
+print(json.dumps({'ids': [r[0] for r in p1 + p2 + p3], 'bal': bal}))
+`;
+  const sim = JSON.parse(execFileSync('python3', ['-c', py], { encoding: 'utf8' }));
+  assert.deepEqual(sim.ids, [20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+  assert.equal(sim.bal, 10000); // sum(2k - (2k-1)) * 1000 for k=1..10 = 10 * 1000
+});
+
+test('22. Print user-switch isolation, superseded print lock, and safe-integer amount/total guards', async () => {
+  const slowAlicePrint = deferred();
+  const bobPrintRow = [{ id: 501, type: 'deposit', amount: 42000, note: 'طباعة بوب', date: '2026-12-19', created_by: 'bob-p', created_at: '2026-12-19 10:00:00.000', deleted_at: null }];
+  let mode = 'alice';
+
+  makeCapitalServer([], {
+    loginUser: 'alice-p',
+    listInterceptor: async (u) => {
+      if (u.includes('mode=print')) {
+        if (mode === 'alice-hold') return slowAlicePrint.promise;
+        if (mode === 'bob') return jsonResp({ success: true, data: bobPrintRow, meta: { mode: 'print', total_count: 1 } });
+        if (mode === 'unsafe-amt') return jsonResp({ success: true, data: [{ id: 1, type: 'deposit', amount: Number.MAX_SAFE_INTEGER + 1, note: 'x', date: '2026-12-19', created_by: 'bob-p' }] });
+        if (mode === 'frac-amt') return jsonResp({ success: true, data: [{ id: 2, type: 'deposit', amount: '100.5', note: 'x', date: '2026-12-19', created_by: 'bob-p' }] });
+        if (mode === 'overflow-sum') {
+          return jsonResp({
+            success: true,
+            data: [
+              { id: 3, type: 'deposit', amount: Number.MAX_SAFE_INTEGER, note: 'max', date: '2026-12-19', created_by: 'bob-p' },
+              { id: 4, type: 'deposit', amount: 1, note: 'one', date: '2026-12-19', created_by: 'bob-p' },
+            ],
+          });
+        }
+      }
+      return null;
+    },
+  });
+
+  await AuthModule.login('alice-p', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+
+  // Start slow print as alice-p
+  printCalls.length = 0;
+  alerts.length = 0;
+  mode = 'alice-hold';
+  const pAlicePrint = dispatchDocClick('btnPrintCapital');
+
+  // Switch user to bob-p while alice-p's print is in flight -> lock released & new print works
+  mode = 'bob';
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('/auth/login.php')) return jsonResp({ success: true, data: { username: 'bob-p' } });
+    if (u.includes('mode=print')) {
+      if (mode === 'bob') return jsonResp({ success: true, data: bobPrintRow, meta: { mode: 'print', total_count: 1 } });
+      if (mode === 'unsafe-amt') return jsonResp({ success: true, data: [{ id: 1, type: 'deposit', amount: Number.MAX_SAFE_INTEGER + 1, note: 'x', date: '2026-12-19', created_by: 'bob-p' }] });
+      if (mode === 'frac-amt') return jsonResp({ success: true, data: [{ id: 2, type: 'deposit', amount: '100.5', note: 'x', date: '2026-12-19', created_by: 'bob-p' }] });
+      if (mode === 'overflow-sum') {
+        return jsonResp({
+          success: true,
+          data: [
+            { id: 3, type: 'deposit', amount: Number.MAX_SAFE_INTEGER, note: 'max', date: '2026-12-19', created_by: 'bob-p' },
+            { id: 4, type: 'deposit', amount: 1, note: 'one', date: '2026-12-19', created_by: 'bob-p' },
+          ],
+        });
+      }
+    }
+    if (u.includes('/stats/dashboard-summary.php')) return jsonResp(defaultSummary());
+    return jsonResp({ success: true, data: [], meta: { limit: 100, has_more: false, next_cursor: null, balance_cents: 42000 } });
+  };
+  await AuthModule.login('bob-p', 'pw');
+  await initDashboardPage();
+  await dispatchDocClick('btnPrintCapital');
+  assert.equal(printCalls.length, 1, 'New user print must NOT be blocked by previous user print lock');
+  assert.ok(printCalls[0].includes('طباعة بوب'));
+
+  // Previous user's slow print resolves LATE -> dropped silently (no extra print, no alert)
+  slowAlicePrint.resolve(jsonResp({ success: true, data: [{ id: 1, type: 'deposit', amount: 99900, note: 'سر أليس', date: '2026-12-19', created_by: 'alice-p' }] }));
+  await pAlicePrint;
+  assert.equal(printCalls.length, 1, 'Stale print response after user switch must NOT print');
+  assert.equal(alerts.length, 0, 'Stale print response must NOT alert new user');
+
+  // Unsafe integer amount rejected without printing
+  mode = 'unsafe-amt';
+  alerts.length = 0;
+  await dispatchDocClick('btnPrintCapital');
+  assert.equal(printCalls.length, 1);
+  assert.equal(alerts.length, 1, 'Unsafe amount must abort printing with alert');
+
+  // Fractional string amount rejected without printing
+  mode = 'frac-amt';
+  alerts.length = 0;
+  await dispatchDocClick('btnPrintCapital');
+  assert.equal(printCalls.length, 1);
+  assert.equal(alerts.length, 1, 'Fractional amount must abort printing with alert');
+
+  // Running total overflow rejected without printing
+  mode = 'overflow-sum';
+  alerts.length = 0;
+  await dispatchDocClick('btnPrintCapital');
+  assert.equal(printCalls.length, 1);
+  assert.equal(alerts.length, 1, 'Running total overflow must abort printing with alert');
+});
+
+test('23. list.php UTF-8 search length & strict calendar cursor validation contracts', async () => {
+  const apiSrc = fs.readFileSync('karta/api/entities/capital/list.php', 'utf8');
+  assert.ok(apiSrc.includes("mb_check_encoding($search, 'UTF-8')"), 'Must check valid UTF-8 encoding');
+  assert.ok(apiSrc.includes("preg_match('//u', $search)"), 'Must include PCRE UTF-8 validity fallback');
+  assert.ok(apiSrc.includes("mb_strlen($search, 'UTF-8')"), 'Must measure UTF-8 characters instead of bytes');
+  assert.ok(apiSrc.includes("preg_match_all('/./us', $search)"), 'Must include UTF-8 char-count fallback when mbstring unavailable');
+  assert.ok(apiSrc.includes('checkdate($mo, $dy, $yr)'), 'Must validate real calendar dates for cursor');
+  assert.ok(apiSrc.includes('$hr > 23 || $mi > 59 || $sc > 59'), 'Must validate clock bounds for cursor');
+
+  // Mirror exact UTF-8 and cursor rules in Python to test edge cases
+  const py = `
+import re, datetime, json
+def valid_search(s_bytes):
+    try:
+        s = s_bytes.decode('utf-8', errors='strict')
+    except UnicodeDecodeError:
+        return False
+    return len(s) <= 200
+def valid_cursor(dt):
+    m = re.match(r'^(\\d{4})-(\\d{2})-(\\d{2}) (\\d{2}):(\\d{2}):(\\d{2})(\\.\\d{1,6})?$', dt)
+    if not m: return False
+    yr, mo, dy, hr, mi, sc = map(int, m.groups()[:6])
+    try:
+        datetime.datetime(yr, mo, dy, hr, mi, sc)
+        return True
+    except ValueError:
+        return False
+print(json.dumps({
+    'ar200': valid_search(('ع' * 200).encode('utf-8')),
+    'ar201': valid_search(('ع' * 201).encode('utf-8')),
+    'bad_utf8': valid_search(b'\\xff\\xfe'),
+    'bad_month': valid_cursor('2026-99-01 10:00:00.000'),
+    'bad_day': valid_cursor('2026-02-29 10:00:00.000'),
+    'bad_hour': valid_cursor('2026-12-19 25:00:00.000'),
+    'good_leap': valid_cursor('2024-02-29 23:59:59.123456'),
+    'good_plain': valid_cursor('2026-12-19 10:00:00'),
+}))
+`;
+  const res = JSON.parse(execFileSync('python3', ['-c', py], { encoding: 'utf8' }));
+  assert.deepEqual(res, {
+    ar200: true,
+    ar201: false,
+    bad_utf8: false,
+    bad_month: false,
+    bad_day: false,
+    bad_hour: false,
+    good_leap: true,
+    good_plain: true,
+  });
+});

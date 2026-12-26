@@ -5,7 +5,7 @@
  */
 
 import { Money } from './money.js';
-import { calculateRowOfficeDeduction, calculateWeightTotal } from './services/financialCalculator.js';
+import { calculateRowOfficeDeduction } from './services/financialCalculator.js';
 import {
   ROW_DISBURSEMENT_STATUS,
   getRowDisbursementStatus,
@@ -14,10 +14,8 @@ import {
 import { AuthModule } from './auth.js';
 import { FinancialService } from './financial.js';
 import { printHTML, buildPrintDocument } from './printEngine.js';
-import { DBProvider } from './services/dbProvider.js';
+import { ApiClient } from './services/apiClient.js';
 import { ClientRepository } from './services/clientRepository.js';
-import { ReceiptRepository } from './services/receiptRepository.js';
-import { TreasuryRepository } from './services/treasuryRepository.js';
 import { DashboardRepository } from './services/dashboardRepository.js';
 import { DateUtils } from './dateUtils.js';
 import { dbBool } from './dbTypes.js';
@@ -29,26 +27,62 @@ const TREASURY_EFFECT = Object.freeze({ EXPENSE: 'expense', SALARY: 'salary' });
 const DOMAIN_EVENT = Object.freeze({
   TREASURY_CHANGED : 'treasury:changed',
   RECEIPTS_CHANGED : 'receipts:changed',
-  OFFICES_CHANGED  : 'offices:changed',
   OWNERS_CHANGED   : 'owners:changed',
 });
 
 // ─── CONFIGURATION ──────────────────────────────────────────────────────────
 
-const STORE_MAIN_CAPITAL = 'mainCapitalTreasury';
-const STORE_RECEIPTS = 'receipts';
-const STORE_TREASURY = 'treasury';
-const STORE_OFFICES = 'offices';
-
 const STATE = {
-  quickRange: '', // 'day', 'week', 'month', or ''
+  quickRange: '', // 'day', 'week', 'month', 'manual', or ''
   from: '',
   to: '',
-  searchQuery: '',
-  capitalCollapsed: false,
+  capitalCollapsed: true, // Collapsed by default — lazy-loads on first expansion
 };
 
+const CAPITAL_PAGE_SIZE = 100;
+
 let _isSavingCapital = false; // module-scoped submit lock to prevent double-click submissions
+let _isPrintingCapital = false;
+let _printCapitalSeq = 0;
+let _activeUsername = null;
+
+// Independent request tokens & state for each dashboard section
+let _periodStatsSeq = 0;
+let _inFlightPeriodKey = null;
+let _inFlightPeriodPassive = false;
+let _inFlightPeriodPromise = null;
+let _pendingTrailingPeriodRefresh = false;
+const _periodStatsState = {
+  status: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+  data: null,     // { cardPayoutsCents, officeCollectionsCents, expensesAndSalariesCents, netProfitCents }
+  errorMessage: '',
+  loadedKey: null,
+};
+
+let _pendingSeq = 0;
+const _pendingState = {
+  status: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+  value: null,    // decimal number when ready
+  errorMessage: '',
+};
+
+let _capitalSeq = 0;
+let _capitalInFlightPassive = false;
+let _capitalTrailingRefresh = false;
+const _capitalState = {
+  initialized: false,
+  loading: false,
+  loadingMore: false,
+  items: [],
+  hasMore: false,
+  nextCursor: null,    // { created_at, id } | null
+  balanceCents: null,  // complete-ledger integer cents from server (never summed from loaded page)
+  appliedSearch: '',
+  draftSearch: '',
+  errorMessage: '',
+  loadMoreError: '',
+  needsRefresh: false,
+};
 
 function _currentUsername() {
   const session = AuthModule.getSession();
@@ -68,28 +102,166 @@ function _esc(v) {
 
 // ─── DATE HELPERS ────────────────────────────────────────────────────────────
 
-function _setQuickFilterRange(rangeType) {
-  const to = new Date();
-  const from = new Date();
-  if (rangeType === 'day') {
-    // Today
-    STATE.from = DateUtils.toLocalDate(to);
-    STATE.to = DateUtils.toLocalDate(to);
-  } else if (rangeType === 'week') {
-    // Last 7 days
-    from.setDate(to.getDate() - 6);
-    STATE.from = DateUtils.toLocalDate(from);
-    STATE.to = DateUtils.toLocalDate(to);
-  } else if (rangeType === 'month') {
-    // Last 30 days
-    from.setDate(to.getDate() - 29);
-    STATE.from = DateUtils.toLocalDate(from);
-    STATE.to = DateUtils.toLocalDate(to);
-  } else {
-    STATE.from = '';
-    STATE.to = '';
+function _shiftIsoDate(isoDate, deltaDays) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  const yy = String(dt.getUTCFullYear()).padStart(4, '0');
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+function _isValidCalendarIsoDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function _validateManualDateRange(from, to) {
+  const f = typeof from === 'string' ? from.trim() : '';
+  const t = typeof to === 'string' ? to.trim() : '';
+  if (!f || !t) {
+    return { valid: false, message: 'يرجى تحديد تاريخ البداية وتاريخ النهاية' };
   }
-  STATE.quickRange = rangeType;
+  if (!_isValidCalendarIsoDate(f) || !_isValidCalendarIsoDate(t)) {
+    return { valid: false, message: 'صيغة التاريخ غير صالحة (YYYY-MM-DD)' };
+  }
+  if (f > t) {
+    return { valid: false, message: 'تاريخ البداية لا يمكن أن يكون بعد تاريخ النهاية' };
+  }
+  return { valid: true, from: f, to: t, message: '' };
+}
+
+function _setFilterMessage(message = '') {
+  const msgEl = document.getElementById('dashFilterMsg');
+  if (!msgEl) return;
+  if (message) {
+    msgEl.textContent = message;
+    msgEl.classList.remove('hidden');
+  } else {
+    msgEl.textContent = '';
+    msgEl.classList.add('hidden');
+  }
+}
+
+function _computeQuickFilterRange(rangeType) {
+  const today = _todayISO();
+  if (rangeType === 'day') {
+    // Today (Africa/Cairo)
+    return { from: today, to: today };
+  }
+  if (rangeType === 'week') {
+    // Last 7 days, inclusive of today (Africa/Cairo)
+    return { from: _shiftIsoDate(today, -6), to: today };
+  }
+  if (rangeType === 'month') {
+    // Last 30 days, inclusive of today (Africa/Cairo)
+    return { from: _shiftIsoDate(today, -29), to: today };
+  }
+  return { from: '', to: '' };
+}
+
+function _isDashboardHidden() {
+  const page = document.getElementById('dashboardPage');
+  return !page || page.classList.contains('hidden');
+}
+
+function _buildPeriodKey(from, to) {
+  return from && to ? `${from}|${to}` : 'ALL';
+}
+
+function _buildPeriodQueryString(from, to) {
+  if (from && to) {
+    return `?${new URLSearchParams({ from_date: from, to_date: to }).toString()}`;
+  }
+  return '';
+}
+
+function _parseFiniteIntegerCents(data, field) {
+  if (!Object.prototype.hasOwnProperty.call(data, field)) return null;
+  const v = data[field];
+  if (typeof v !== 'number' || !Number.isSafeInteger(v)) return null;
+  return v;
+}
+
+function _parsePeriodStatsResponse(res) {
+  if (!res || res.success !== true) {
+    return {
+      ok: false,
+      message: (res && typeof res.message === 'string' && res.message.trim())
+        ? res.message.trim()
+        : 'تعذر تحميل إحصائيات لوحة التحكم',
+    };
+  }
+  const data = res.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, message: 'استجابة الإحصائيات غير صالحة' };
+  }
+  const cardPayoutsCents = _parseFiniteIntegerCents(data, 'total_card_payouts_cents');
+  const officeCollectionsCents = _parseFiniteIntegerCents(data, 'office_collections_cents');
+  const expensesAndSalariesCents = _parseFiniteIntegerCents(data, 'expenses_and_salaries_cents');
+  if (
+    cardPayoutsCents === null ||
+    officeCollectionsCents === null ||
+    expensesAndSalariesCents === null
+  ) {
+    return { ok: false, message: 'بيانات الإحصائيات ناقصة أو غير صالحة' };
+  }
+  const totalOutflowCents = cardPayoutsCents + expensesAndSalariesCents;
+  const netProfitCents = officeCollectionsCents - totalOutflowCents;
+  if (!Number.isSafeInteger(totalOutflowCents) || !Number.isSafeInteger(netProfitCents)) {
+    return { ok: false, message: 'بيانات الإحصائيات خارج النطاق الآمن' };
+  }
+  return {
+    ok: true,
+    data: {
+      cardPayoutsCents,
+      officeCollectionsCents,
+      expensesAndSalariesCents,
+      netProfitCents,
+    },
+  };
+}
+
+function _resetSectionStates() {
+  STATE.quickRange = '';
+  STATE.from = '';
+  STATE.to = '';
+  STATE.capitalCollapsed = true;
+
+  _periodStatsSeq += 1;
+  _inFlightPeriodKey = null;
+  _inFlightPeriodPassive = false;
+  _inFlightPeriodPromise = null;
+  _pendingTrailingPeriodRefresh = false;
+  _periodStatsState.status = 'idle';
+  _periodStatsState.data = null;
+  _periodStatsState.errorMessage = '';
+  _periodStatsState.loadedKey = null;
+
+  _pendingSeq += 1;
+  _pendingState.status = 'idle';
+  _pendingState.value = null;
+  _pendingState.errorMessage = '';
+
+  _capitalSeq += 1;
+  _printCapitalSeq += 1;
+  _isPrintingCapital = false;
+  _capitalInFlightPassive = false;
+  _capitalTrailingRefresh = false;
+  _capitalState.initialized = false;
+  _capitalState.loading = false;
+  _capitalState.loadingMore = false;
+  _capitalState.items = [];
+  _capitalState.hasMore = false;
+  _capitalState.nextCursor = null;
+  _capitalState.balanceCents = null;
+  _capitalState.appliedSearch = '';
+  _capitalState.draftSearch = '';
+  _capitalState.errorMessage = '';
+  _capitalState.loadMoreError = '';
+  _capitalState.needsRefresh = false;
 }
 
 // ─── AGGREGATE CALCULATIONS (DETERMINISTIC & MEMORIZED) ──────────────────────
@@ -316,15 +488,7 @@ export function calculateTotalCollectedFromCompanies(activeReceipts, offices, mo
   return Money.toDecimal(totalCents);
 }
 
-async function _calculateTotalCollectedFromCompanies(username, activeReceipts, offices, movements = null) {
-  return calculateTotalCollectedFromCompanies(activeReceipts, offices, movements);
-}
-
 // ─── PRIMARY CAPITAL TREASURY STORAGE LAYER ──────────────────────────────────
-
-async function _getCapitalTransactions(username, options = {}) {
-  return DashboardRepository.getCapitalTransactions(username, options);
-}
 
 async function _addCapitalTransaction(username, type, amount, note, date) {
   const cents = Money.toCents(amount);
@@ -502,6 +666,14 @@ function _injectIsolatedStyles() {
     .dashboard-apply-btn:hover {
       background-color: #3730a3 !important;
       box-shadow: 0 4px 6px rgba(79, 70, 229, 0.15) !important;
+    }
+
+    .dashboard-filter-msg {
+      margin: 0 !important;
+      font-size: 0.75rem !important;
+      font-weight: 700 !important;
+      color: #b91c1c !important;
+      text-align: right !important;
     }
 
     /* Statistics Responsive Grid */
@@ -741,6 +913,40 @@ function _injectIsolatedStyles() {
       display: flex !important;
       gap: 0.75rem !important;
       align-items: center !important;
+      flex-wrap: wrap !important;
+    }
+
+    .dashboard-pagination-bar {
+      display: flex !important;
+      align-items: center !important;
+      justify-content: space-between !important;
+      gap: 0.75rem !important;
+      flex-wrap: wrap !important;
+      font-size: 0.75rem !important;
+      color: #4b5563 !important;
+      font-weight: 700 !important;
+    }
+
+    .dashboard-load-more-btn {
+      background-color: #1f2937 !important;
+      color: #ffffff !important;
+      font-weight: 700 !important;
+      font-size: 0.75rem !important;
+      padding: 0.45rem 1.1rem !important;
+      border-radius: 0.5rem !important;
+      border: none !important;
+      cursor: pointer !important;
+      font-family: inherit !important;
+      transition: background-color 0.15s !important;
+    }
+
+    .dashboard-load-more-btn:hover:not(:disabled) {
+      background-color: #111827 !important;
+    }
+
+    .dashboard-load-more-btn:disabled {
+      opacity: 0.6 !important;
+      cursor: not-allowed !important;
     }
 
     .dashboard-search-input {
@@ -1008,6 +1214,7 @@ function _renderShell() {
               <input id="dashToDate" type="date">
               <button id="btnApplyManualDate" type="button" class="dashboard-apply-btn">تطبيق</button>
             </div>
+            <p id="dashFilterMsg" class="dashboard-filter-msg hidden" role="alert"></p>
           </div>
         </div>
       </div>
@@ -1026,20 +1233,20 @@ function _renderShell() {
             <span>الخزنة الرئيسية (رأس المال الخاص)</span>
           </div>
           <button id="btnCollapseCapital" class="dashboard-capital-arrow" aria-label="عرض أو إخفاء الخزنة الرئيسية">
-            <svg id="svgCollapseArrow" fill="none" stroke="currentColor" viewBox="0 0 24 24" style="width:20px;height:20px; transition: transform 0.2s ease;">
+            <svg id="svgCollapseArrow" fill="none" stroke="currentColor" viewBox="0 0 24 24" style="width:20px;height:20px; transition: transform 0.2s ease; transform: ${STATE.capitalCollapsed ? 'rotate(180deg)' : 'rotate(0deg)'};">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M19 9l-7 7-7-7"/>
             </svg>
           </button>
         </div>
 
         <!-- Collapsible Content -->
-        <div id="capitalContent" class="dashboard-capital-content">
+        <div id="capitalContent" class="dashboard-capital-content${STATE.capitalCollapsed ? ' hidden' : ''}">
           <div class="dashboard-capital-layout">
             <!-- Balance and Quick Actions Card -->
             <div class="dashboard-capital-balance-card">
               <div>
                 <p class="dashboard-capital-balance-label">رصيد الخزنة الرئيسية الحالي</p>
-                <h3 id="capitalBalanceVal" class="dashboard-capital-balance-value">0.00 جنيه</h3>
+                <h3 id="capitalBalanceVal" class="dashboard-capital-balance-value">—</h3>
               </div>
               <div class="dashboard-capital-actions">
                 <button id="btnCapitalDeposit" type="button" class="dashboard-btn dashboard-btn-success">➕ إيداع رأس مال</button>
@@ -1051,6 +1258,8 @@ function _renderShell() {
             <div class="dashboard-capital-controls">
               <div class="dashboard-search-bar">
                 <input id="capitalSearchInput" type="text" placeholder="🔍 ابحث في حركات الخزنة الرئيسية..." class="dashboard-search-input">
+                <button id="btnCapitalSearch" type="button" class="dashboard-apply-btn">بحث</button>
+                <button id="btnCapitalClearSearch" type="button" class="dashboard-filter-btn">مسح</button>
                 <button id="btnPrintCapital" type="button" class="dashboard-print-btn">🖨️ طباعة كشف الخزنة</button>
               </div>
 
@@ -1071,6 +1280,12 @@ function _renderShell() {
                   </tbody>
                 </table>
               </div>
+
+              <div id="capitalPaginationBar" class="dashboard-pagination-bar">
+                <span id="capitalPaginationInfo"></span>
+                <button id="btnLoadMoreCapital" type="button" class="dashboard-load-more-btn hidden">تحميل المزيد (100)</button>
+              </div>
+              <p id="capitalLoadMoreMsg" class="dashboard-filter-msg hidden" role="alert"></p>
             </div>
           </div>
         </div>
@@ -1118,84 +1333,148 @@ function _renderShell() {
   }
 }
 
-async function _refreshDashboard(options = {}) {
-  const username = _currentUsername();
+/**
+ * Refresh ONLY the 3 period-dependent summary cards and frontend Net Profit
+ * from GET /api/stats/dashboard-summary.php.
+ * Never reloads Pending Amounts or Capital Treasury.
+ */
+async function _refreshPeriodCards(options = {}) {
+  const from = STATE.from && STATE.to ? STATE.from : '';
+  const to = STATE.from && STATE.to ? STATE.to : '';
+  const key = _buildPeriodKey(from, to);
+  const isPassive = options.passive === true;
 
-  // 1. Read raw tables via repositories
-  const allReceipts = await ReceiptRepository.getAll(username, options);
-  const allTreasury = await TreasuryRepository.getAll(username, options);
-  const offices = await DBProvider.getAll(STORE_OFFICES, { username }, options);
-
-  // 2. Filter datasets based on selected dates with defense & deduplication guards
-  const seenReceiptIds = new Set();
-  const activeReceipts = (allReceipts || []).filter(r => {
-    if (!r || (r.deleted_at !== null && r.deleted_at !== undefined)) return false;
-    if (r.id !== undefined && r.id !== null) {
-      const rid = String(r.id);
-      if (seenReceiptIds.has(rid)) return false;
-      seenReceiptIds.add(rid);
+  // Deduplicate concurrent same-key requests, except never let a non-passive
+  // refresh (user action or real mutation) reuse an older passive poll.
+  if (
+    !options.force &&
+    _inFlightPeriodPromise &&
+    _inFlightPeriodKey === key &&
+    (isPassive || !_inFlightPeriodPassive)
+  ) {
+    // If a passive sync poll arrives while a non-passive same-key request is in
+    // flight, schedule ONE trailing passive refresh after it settles so a
+    // concurrent server commit cannot be missed after syncService advances versions.
+    if (isPassive && !_inFlightPeriodPassive) {
+      _pendingTrailingPeriodRefresh = true;
     }
-    const d = String(r.receipt_date || '').split('T')[0];
-    if (STATE.from && d < STATE.from) return false;
-    if (STATE.to && d > STATE.to) return false;
-    return true;
-  });
+    return _inFlightPeriodPromise;
+  }
 
-  const seenTreasuryIds = new Set();
-  const activeTreasury = (allTreasury || []).filter(t => {
-    if (!t || dbBool(t.is_reversed) || (t.deleted_at !== null && t.deleted_at !== undefined)) return false;
-    if (t.id !== undefined && t.id !== null) {
-      const tid = String(t.id);
-      if (seenTreasuryIds.has(tid)) return false;
-      seenTreasuryIds.add(tid);
-    }
-    const d = String(t.date || '').split('T')[0];
-    if (STATE.from && d < STATE.from) return false;
-    if (STATE.to && d > STATE.to) return false;
-    return true;
-  });
+  const seq = ++_periodStatsSeq;
+  const qs = _buildPeriodQueryString(from, to);
 
-  // ─── CALCULATE STATISTICS ──────────────────────────────────────────────────
-
-  // Card 1: "إجمالي صرف الكارتات" — Sum of net_due from filtered active receipts
-  let totalReceiptCents = 0;
-  for (const r of activeReceipts) {
-    if (r) {
-      totalReceiptCents += Number(r.net_due) || 0; // net_due is stored as cents
+  if (!isPassive && _periodStatsState.loadedKey !== key) {
+    _periodStatsState.status = 'loading';
+    _periodStatsState.data = null;
+    _periodStatsState.errorMessage = '';
+    if (!_isDashboardHidden()) {
+      _renderSummaryCards();
     }
   }
-  const totalReceiptsVal = Money.toDecimal(totalReceiptCents);
 
-  // Card 2: "المصروفات والمرتبات" & net profit components
-  // صافي الربح = مجموع قيمة خانة الصرف في النماذج المدخلة - المصروفات - المرتبات
-  const {
-    totalSarfCents,
-    expensesCents,
-    salariesCents,
-    totalExpenseCents,
-    netProfitCents,
-  } = calculateDashboardNetProfit(activeReceipts, activeTreasury);
-  const totalExpenseVal = Money.toDecimal(totalExpenseCents);
-  const netProfitVal = Money.toDecimal(netProfitCents);
+  const requestPromise = (async () => {
+    let parsed;
+    try {
+      const res = await ApiClient.get(`/stats/dashboard-summary.php${qs}`, options);
+      parsed = _parsePeriodStatsResponse(res);
+    } catch (err) {
+      parsed = {
+        ok: false,
+        message: err?.message || 'تعذر تحميل إحصائيات لوحة التحكم',
+      };
+    }
 
-  // Card 3: "إجمالي المحصل من المكاتب" — Total credited to office balances from disbursed receipt rows
-  const totalCollectedFromCompanies = await _calculateTotalCollectedFromCompanies(
-    username,
-    activeReceipts,
-    offices,
-    allTreasury
-  );
+    // Ignore stale responses superseded by a newer filter change or refresh.
+    if (seq !== _periodStatsSeq) return;
 
-  // Card 5: "المبالغ المعلقة" — Sum of ABS(balance) for all customers with negative current balance (period-independent)
-  const pendingBalancesVal = await calculatePendingCustomerBalances(username, options);
+    if (parsed.ok) {
+      _periodStatsState.status = 'ready';
+      _periodStatsState.data = parsed.data;
+      _periodStatsState.errorMessage = '';
+      _periodStatsState.loadedKey = key;
+    } else {
+      _periodStatsState.status = 'error';
+      _periodStatsState.data = null;
+      _periodStatsState.errorMessage = parsed.message;
+      _periodStatsState.loadedKey = null;
+    }
 
-  // ─── RENDER STATISTICS CARDS ────────────────────────────────────────────────
+    if (!_isDashboardHidden()) {
+      _renderSummaryCards();
+    }
+  })();
 
-  _renderSummaryCards(totalReceiptsVal, totalExpenseVal, totalCollectedFromCompanies, netProfitVal, pendingBalancesVal);
+  const wrapped = requestPromise.finally(() => {
+    if (_inFlightPeriodPromise === wrapped) {
+      const shouldFollowUp = _pendingTrailingPeriodRefresh && seq === _periodStatsSeq && !_isDashboardHidden();
+      const followUpKey = _inFlightPeriodKey;
+      _inFlightPeriodPromise = null;
+      _inFlightPeriodKey = null;
+      _inFlightPeriodPassive = false;
+      _pendingTrailingPeriodRefresh = false;
 
-  // ─── RENDER CAPITAL TREASURY ────────────────────────────────────────────────
+      if (shouldFollowUp && _buildPeriodKey(STATE.from && STATE.to ? STATE.from : '', STATE.from && STATE.to ? STATE.to : '') === followUpKey) {
+        void _refreshPeriodCards({ passive: true });
+      }
+    }
+  });
+  _inFlightPeriodKey = key;
+  _inFlightPeriodPassive = isPassive;
+  _inFlightPeriodPromise = wrapped;
 
-  await _renderCapitalTreasury(username, options);
+  return wrapped;
+}
+
+/**
+ * Refresh ONLY Card 5 (Pending Amounts) independently of date filters.
+ * Preserves existing calculatePendingCustomerBalances() semantics and isolates errors.
+ */
+async function _refreshPendingCard(options = {}) {
+  const seq = ++_pendingSeq;
+  const isPassive = options.passive === true;
+
+  let username;
+  try {
+    username = _currentUsername();
+  } catch (err) {
+    if (seq !== _pendingSeq) return;
+    _pendingState.status = 'error';
+    _pendingState.value = null;
+    _pendingState.errorMessage = err?.message || 'تعذر التحقق من الجلسة';
+    if (!_isDashboardHidden()) {
+      _renderSummaryCards();
+    }
+    return;
+  }
+
+  if (!isPassive && _pendingState.status !== 'ready') {
+    _pendingState.status = 'loading';
+    _pendingState.errorMessage = '';
+    if (!_isDashboardHidden()) {
+      _renderSummaryCards();
+    }
+  }
+
+  try {
+    const value = await calculatePendingCustomerBalances(username, options);
+    if (seq !== _pendingSeq) return;
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new Error('قيمة المبالغ المعلقة غير صالحة');
+    }
+    _pendingState.status = 'ready';
+    _pendingState.value = value;
+    _pendingState.errorMessage = '';
+  } catch (err) {
+    if (seq !== _pendingSeq) return;
+    _pendingState.status = 'error';
+    _pendingState.value = null;
+    _pendingState.errorMessage = err?.message || 'تعذر تحميل المبالغ المعلقة';
+  }
+
+  if (!_isDashboardHidden()) {
+    _renderSummaryCards();
+  }
 }
 
 /**
@@ -1302,81 +1581,161 @@ export async function calculatePendingCustomerBalances(_username, options = {}) 
   return Money.toDecimal(totalPendingCents);
 }
 
-function _renderSummaryCards(totalReceiptsVal, totalExpenseVal, totalCollectedFromCompanies, netProfitVal, pendingBalancesVal) {
+function _renderSummaryCards() {
   const container = document.getElementById('dashboardStatsGrid');
   if (!container) return;
 
-  const fmt = (v) => Money.fmt(v);
-
-  const cardHtml = (title, value, description, gradientClass) => `
+  const cardHtml = (title, valueHtml, description, gradientClass) => `
     <div class="dashboard-stat-card ${gradientClass}">
       <div>
         <p class="dashboard-stat-title">${_esc(title)}</p>
-        <p class="dashboard-stat-value">${fmt(value)} <span>ج.م</span></p>
+        <p class="dashboard-stat-value">${valueHtml}</p>
       </div>
       <p class="dashboard-stat-desc">${_esc(description)}</p>
     </div>`;
 
+  const amountHtml = (formatted) => `${formatted} <span>ج.م</span>`;
+
+  const pStatus = _periodStatsState.status;
+  const pData = _periodStatsState.data;
+  const pReady = pStatus === 'ready' && pData !== null;
+  const pError = pStatus === 'error';
+  const pErrDesc = _periodStatsState.errorMessage || 'تعذر تحميل البيانات';
+
+  const card1Value = pReady ? amountHtml(Money.fmtCents(pData.cardPayoutsCents)) : (pError ? '—' : '...');
+  const card1Desc = pReady ? 'صافي الصرف في الفترة المحددة' : (pError ? pErrDesc : 'جاري تحميل البيانات...');
+
+  const card2Value = pReady ? amountHtml(Money.fmtCents(pData.expensesAndSalariesCents)) : (pError ? '—' : '...');
+  const card2Desc = pReady ? 'المصاريف التشغيلية والمرتبات المباشرة' : (pError ? pErrDesc : 'جاري تحميل البيانات...');
+
+  const card3Value = pReady ? amountHtml(Money.fmtCents(pData.officeCollectionsCents)) : (pError ? '—' : '...');
+  const card3Desc = pReady ? 'مجموع مستحقات الحمولة من المكاتب ماليًا' : (pError ? pErrDesc : 'جاري تحميل البيانات...');
+
+  const card4Value = pReady ? amountHtml(Money.fmtCents(pData.netProfitCents)) : (pError ? '—' : '...');
+  const card4Desc = pReady
+    ? 'المعادلة: المحصل من المكاتب - (صرف الكارتات + المصروفات والمرتبات)'
+    : (pError ? pErrDesc : 'جاري تحميل البيانات...');
+  const card4Class = pReady
+    ? (pData.netProfitCents >= 0 ? 'dashboard-stat-emerald' : 'dashboard-stat-rose')
+    : (pError ? 'dashboard-stat-rose' : 'dashboard-stat-emerald');
+
+  const pendReady = _pendingState.status === 'ready' && _pendingState.value !== null;
+  const pendError = _pendingState.status === 'error';
+  const card5Value = pendReady ? amountHtml(Money.fmt(_pendingState.value)) : (pendError ? '—' : '...');
+  const card5Desc = pendReady
+    ? 'إجمالي الأرصدة السالبة المستحقة على العملاء'
+    : (pendError ? (_pendingState.errorMessage || 'تعذر تحميل المبالغ المعلقة') : 'جاري تحميل البيانات...');
+
   container.innerHTML = `
-    ${cardHtml('إجمالي صرف الكارتات', totalReceiptsVal, 'صافي الصرف في الفترة المحددة', 'dashboard-stat-indigo')}
-    ${cardHtml('المصروفات والمرتبات', totalExpenseVal, 'المصاريف التشغيلية والمرتبات المباشرة', 'dashboard-stat-rose')}
-    ${cardHtml('إجمالي المحصل من المكاتب', totalCollectedFromCompanies, 'مجموع مستحقات الحمولة من المكاتب ماليًا', 'dashboard-stat-sky')}
-    ${cardHtml('صافي الربح', netProfitVal, 'المعادلة: إجمالي خانة الصرف - المصروفات - المرتبات', netProfitVal >= 0 ? 'dashboard-stat-emerald' : 'dashboard-stat-rose')}
-    ${cardHtml('المبالغ المعلقة', pendingBalancesVal, 'إجمالي الأرصدة السالبة المستحقة على العملاء', 'dashboard-stat-teal')}
+    ${cardHtml('إجمالي صرف الكارتات', card1Value, card1Desc, 'dashboard-stat-indigo')}
+    ${cardHtml('المصروفات والمرتبات', card2Value, card2Desc, 'dashboard-stat-rose')}
+    ${cardHtml('إجمالي المحصل من المكاتب', card3Value, card3Desc, 'dashboard-stat-sky')}
+    ${cardHtml('صافي الربح', card4Value, card4Desc, card4Class)}
+    ${cardHtml('المبالغ المعلقة', card5Value, card5Desc, 'dashboard-stat-teal')}
   `;
 }
 
-async function _renderCapitalTreasury(username, options = {}) {
+function _parseCapitalBalanceCents(meta) {
+  if (!meta || typeof meta !== 'object' || !Object.prototype.hasOwnProperty.call(meta, 'balance_cents')) {
+    return { present: false, valid: false, value: null };
+  }
+  const raw = meta.balance_cents;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw)) {
+    return { present: true, valid: false, value: null };
+  }
+  return { present: true, valid: true, value: raw };
+}
+
+function _renderCapitalSectionDOM() {
   const tableBody = document.getElementById('capitalTableBody');
   const balanceValEl = document.getElementById('capitalBalanceVal');
-  if (!tableBody || !balanceValEl) return;
+  const searchInput = document.getElementById('capitalSearchInput');
+  const infoEl = document.getElementById('capitalPaginationInfo');
+  const loadMoreBtn = document.getElementById('btnLoadMoreCapital');
+  const loadMoreMsgEl = document.getElementById('capitalLoadMoreMsg');
 
-  const transactions = await _getCapitalTransactions(username, options);
+  if (searchInput && searchInput.value !== _capitalState.draftSearch) {
+    searchInput.value = _capitalState.draftSearch;
+  }
 
-  // Calculate Running Balance
-  let totalBalanceCents = 0;
-  for (const t of (transactions || [])) {
-    if (t) {
-      if (t.type === TREASURY_ENTRY_TYPE.DEPOSIT) {
-        totalBalanceCents += Number(t.amount) || 0;
-      } else {
-        totalBalanceCents -= Number(t.amount) || 0;
-      }
+  if (balanceValEl) {
+    if (_capitalState.balanceCents !== null && Number.isSafeInteger(_capitalState.balanceCents)) {
+      balanceValEl.textContent = `${Money.fmtCents(_capitalState.balanceCents)} جنيه`;
+    } else if (_capitalState.loading && !_capitalState.initialized) {
+      balanceValEl.textContent = '...';
+    } else {
+      balanceValEl.textContent = '—';
     }
   }
-  const currentBalanceDecimal = Money.toDecimal(totalBalanceCents);
-  balanceValEl.textContent = `${Money.fmt(currentBalanceDecimal)} جنيه`;
 
-  // Apply Search Query Filter safely
-  const query = (STATE.searchQuery || '').trim().toLowerCase();
-  const filtered = query
-    ? (transactions || []).filter(t => {
-        if (!t) return false;
-        const typeLabel = t.type === TREASURY_ENTRY_TYPE.DEPOSIT ? 'إيداع' : 'سحب';
-        const hay = [
-          t.date,
-          typeLabel,
-          String(Money.toDecimal(t.amount)),
-          t.note,
-          t.created_by,
-        ].join(' ').toLowerCase();
-        return hay.includes(query);
-      })
-    : (transactions || []);
+  if (loadMoreMsgEl) {
+    if (_capitalState.loadMoreError) {
+      loadMoreMsgEl.textContent = _capitalState.loadMoreError;
+      loadMoreMsgEl.classList.remove('hidden');
+    } else {
+      loadMoreMsgEl.textContent = '';
+      loadMoreMsgEl.classList.add('hidden');
+    }
+  }
 
-  // Sort by created_at descending (latest first)
-  filtered.sort((a, b) => {
-    const timeA = a && a.created_at ? a.created_at : 0;
-    const timeB = b && b.created_at ? b.created_at : 0;
-    return timeB - timeA;
-  });
+  if (loadMoreBtn) {
+    if (_capitalState.initialized && _capitalState.hasMore && !_capitalState.errorMessage) {
+      loadMoreBtn.classList.remove('hidden');
+      loadMoreBtn.disabled = _capitalState.loadingMore || _capitalState.loading;
+      loadMoreBtn.textContent = _capitalState.loadingMore
+        ? 'جاري التحميل...'
+        : `تحميل المزيد (${CAPITAL_PAGE_SIZE})`;
+    } else {
+      loadMoreBtn.classList.add('hidden');
+      loadMoreBtn.disabled = false;
+      loadMoreBtn.textContent = `تحميل المزيد (${CAPITAL_PAGE_SIZE})`;
+    }
+  }
 
-  if (filtered.length === 0) {
+  if (infoEl) {
+    if (!_capitalState.initialized && _capitalState.loading) {
+      infoEl.textContent = 'جاري تحميل حركات الخزنة الرئيسية...';
+    } else if (_capitalState.errorMessage) {
+      infoEl.textContent = '';
+    } else if (_capitalState.initialized) {
+      const count = _capitalState.items.length;
+      const suffix = _capitalState.hasMore
+        ? ' — توجد حركات أخرى'
+        : (count > 0 ? ' — لا توجد حركات أخرى' : '');
+      const searchNote = _capitalState.appliedSearch
+        ? ` (بحث: ${_capitalState.appliedSearch})`
+        : '';
+      infoEl.textContent = `تم عرض ${count} حركة${suffix}${searchNote}`;
+    } else {
+      infoEl.textContent = '';
+    }
+  }
+
+  if (!tableBody) return;
+
+  if (_capitalState.loading && _capitalState.items.length === 0) {
+    tableBody.innerHTML = `<tr><td colspan="6" class="text-center text-gray-400 p-6 font-bold" style="background:#f9fafb;">جاري تحميل البيانات...</td></tr>`;
+    return;
+  }
+
+  if (_capitalState.errorMessage) {
+    const msg = _esc(_capitalState.errorMessage);
+    tableBody.innerHTML = `<tr><td colspan="6" class="text-center text-danger p-6 font-bold" style="background:#fef2f2;">${msg}</td></tr>`;
+    return;
+  }
+
+  if (!_capitalState.initialized) {
+    tableBody.innerHTML = '';
+    return;
+  }
+
+  if (_capitalState.items.length === 0) {
     tableBody.innerHTML = `<tr><td colspan="6" class="text-center text-gray-400 p-6 font-bold" style="background:#f9fafb;">لا توجد حركات مطابقة في سجل الخزنة الرئيسية</td></tr>`;
     return;
   }
 
-  tableBody.innerHTML = filtered.map(t => {
+  // Render strictly in deterministic server order (created_at DESC, id DESC)
+  tableBody.innerHTML = _capitalState.items.map(t => {
     if (!t) return '';
     const isDeposit = t.type === TREASURY_ENTRY_TYPE.DEPOSIT;
     const amountFormatted = Money.fmt(Money.toDecimal(t.amount));
@@ -1386,12 +1745,12 @@ async function _renderCapitalTreasury(username, options = {}) {
     return `
       <tr>
         <td>${_esc(t.date)}</td>
-        <td style="text-align:center;"><span class="${labelClass}">${typeLabel}</span></td>
-        <td class="font-bold ${isDeposit ? 'text-success' : 'text-danger'}" style="direction:ltr;unicode-bidi:embed;text-align:right;">${isDeposit ? '+' : '-'}${amountFormatted}</td>
+        <td style="text-align:center;"><span class="${labelClass}">${_esc(typeLabel)}</span></td>
+        <td class="font-bold ${isDeposit ? 'text-success' : 'text-danger'}" style="direction:ltr;unicode-bidi:embed;text-align:right;">${isDeposit ? '+' : '-'}${_esc(amountFormatted)}</td>
         <td style="color:#4b5563; max-width:250px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${_esc(t.note)}">${_esc(t.note)}</td>
         <td style="text-align:center; color:#6b7280;">${_esc(t.created_by)}</td>
         <td style="text-align:center;" class="no-print">
-          <button type="button" data-action="delete-capital" data-id="${t.id}" style="background:none;border:none;cursor:pointer;font-size:0.875rem;" title="حذف الحركة">
+          <button type="button" data-action="delete-capital" data-id="${_esc(t.id)}" style="background:none;border:none;cursor:pointer;font-size:0.875rem;" title="حذف الحركة">
             🗑️
           </button>
         </td>
@@ -1400,85 +1759,313 @@ async function _renderCapitalTreasury(username, options = {}) {
   }).join('');
 }
 
-// ─── PRINT HANDLER ───────────────────────────────────────────────────────────
-
-function _printCapitalTreasury() {
-  const tbody = document.getElementById('capitalTableBody');
-  if (!tbody) return;
-
-  const rows = [...tbody.querySelectorAll('tr')];
-  if (rows.length === 0 || rows[0].textContent.includes('لا توجد حركات')) {
-    alert('لا توجد حركات للطباعة في سجل الخزنة الرئيسية');
+async function _loadCapitalPage({ reset = true, includeBalance = true, passive = false } = {}) {
+  if (!reset) {
+    if (
+      _capitalState.loading ||
+      _capitalState.loadingMore ||
+      !_capitalState.hasMore ||
+      !_capitalState.nextCursor
+    ) {
+      return;
+    }
+  } else if (passive && _capitalState.loading && !_capitalInFlightPassive) {
+    // Passive sync poll arrived while a non-passive capital reset is already in flight:
+    // queue ONE trailing passive refresh instead of cancelling or missing a concurrent commit.
+    _capitalTrailingRefresh = true;
     return;
   }
 
-  let tableRows = '';
-  let totalIn = 0, totalOut = 0;
+  const seq = ++_capitalSeq;
+  const search = _capitalState.appliedSearch;
+  const reqIncludeBalance = reset ? (includeBalance || _capitalState.balanceCents === null) : (_capitalState.balanceCents === null);
+  const cursor = reset ? null : _capitalState.nextCursor;
+  const requestOptions = passive ? { passive: true } : {};
 
-  rows.forEach(tr => {
-    const cells = tr.querySelectorAll('td');
-    if (cells.length < 5) return;
-    const date = (cells[0]?.textContent || '').trim();
-    const type = (cells[1]?.textContent || '').trim();
-    const amountText = (cells[2]?.textContent || '').trim();
-    const notes = (cells[3]?.textContent || '').trim();
-    const creator = (cells[4]?.textContent || '').trim();
+  if (reset) {
+    _capitalState.loading = true;
+    _capitalState.loadingMore = false;
+    _capitalState.errorMessage = '';
+    _capitalState.loadMoreError = '';
+    _capitalInFlightPassive = passive;
+  } else {
+    _capitalState.loadingMore = true;
+    _capitalState.loadMoreError = '';
+  }
 
-    const amount = parseFloat(amountText.replace(/[^0-9.\-]/g, '')) || 0;
-    if (amountText.startsWith('+')) totalIn += Math.abs(amount);
-    else totalOut += Math.abs(amount);
+  if (!passive && !_isDashboardHidden() && !STATE.capitalCollapsed) {
+    _renderCapitalSectionDOM();
+  }
 
-    tableRows += `
-      <tr>
-        <td style="padding:6px;border:1px solid #000;text-align:center;">${date}</td>
-        <td style="padding:6px;border:1px solid #000;text-align:center;">${type}</td>
-        <td style="padding:6px;border:1px solid #000;text-align:center;font-weight:700;">${amountText}</td>
-        <td style="padding:6px;border:1px solid #000;text-align:right;">${notes}</td>
-        <td style="padding:6px;border:1px solid #000;text-align:center;">${creator}</td>
-      </tr>`;
-  });
+  // Validate session before issuing API request
+  try {
+    _currentUsername();
+  } catch (err) {
+    if (seq !== _capitalSeq) return;
+    _capitalState.loading = false;
+    _capitalState.loadingMore = false;
+    _capitalInFlightPassive = false;
+    _capitalTrailingRefresh = false;
+    if (reset) {
+      _capitalState.balanceCents = null;
+      _capitalState.errorMessage = err?.message || 'تعذر التحقق من الجلسة';
+    } else {
+      _capitalState.loadMoreError = err?.message || 'تعذر التحقق من الجلسة';
+    }
+    if (!_isDashboardHidden() && !STATE.capitalCollapsed) {
+      _renderCapitalSectionDOM();
+    }
+    return;
+  }
 
-  const now = new Date();
-  const dateStr = now.toLocaleDateString('ar-EG', { dateStyle: 'full' });
-  const timeStr = now.toLocaleTimeString('ar-EG', { timeStyle: 'short' });
+  let result;
+  try {
+    result = await DashboardRepository.getCapitalPage(
+      {
+        limit: CAPITAL_PAGE_SIZE,
+        cursor,
+        search,
+        includeBalance: reqIncludeBalance,
+      },
+      requestOptions
+    );
+  } catch (err) {
+    if (seq !== _capitalSeq) return;
+    const shouldFollowUp = reset && _capitalTrailingRefresh && !_isDashboardHidden() && !STATE.capitalCollapsed;
+    _capitalState.loading = false;
+    _capitalState.loadingMore = false;
+    _capitalInFlightPassive = false;
+    _capitalTrailingRefresh = false;
+    if (reset) {
+      if (reqIncludeBalance) {
+        _capitalState.balanceCents = null;
+      }
+      _capitalState.errorMessage = err?.message || 'تعذر تحميل حركات الخزنة الرئيسية';
+    } else {
+      _capitalState.loadMoreError = err?.message || 'تعذر تحميل المزيد من الحركات';
+    }
+    if (!_isDashboardHidden() && !STATE.capitalCollapsed) {
+      _renderCapitalSectionDOM();
+    }
+    if (shouldFollowUp) {
+      void _loadCapitalPage({ reset: true, includeBalance: true, passive: true });
+    }
+    return;
+  }
 
-  const body = `
-    <div style="text-align:center;margin-bottom:16px;border-bottom:2px solid #1e3a8a;padding-bottom:10px;">
-      <h2 style="margin:0;color:#1e3a8a;font-size:16pt;">كشف حساب الخزنة الرئيسية (رأس المال الخاص)</h2>
-      <p style="margin:4px 0 0;color:#6b7280;font-size:9pt;">تاريخ الطباعة: ${dateStr} — ${timeStr}</p>
-    </div>
-    <div style="display:flex;gap:12px;margin-bottom:14px;direction:rtl;">
-      <div style="flex:1;border:1px solid #cbd5e1;border-radius:6px;padding:8px;text-align:center;">
-        <div style="font-size:8pt;color:#6b7280;">إجمالي الإيداعات</div>
-        <div style="font-size:13pt;font-weight:800;color:#059669;">+${Money.fmt(totalIn)} ج.م</div>
-      </div>
-      <div style="flex:1;border:1px solid #cbd5e1;border-radius:6px;padding:8px;text-align:center;">
-        <div style="font-size:8pt;color:#6b7280;">إجمالي السحوبات</div>
-        <div style="font-size:13pt;font-weight:800;color:#dc2626;">-${Money.fmt(totalOut)} ج.م</div>
-      </div>
-      <div style="flex:1;border:1px solid #cbd5e1;border-radius:6px;padding:8px;text-align:center;background-color:#f1f5f9;">
-        <div style="font-size:8pt;color:#6b7280;">صافي الرصيد الحالي</div>
-        <div style="font-size:13pt;font-weight:800;color:#1e3a8a;">${Money.fmt(totalIn - totalOut)} ج.م</div>
-      </div>
-    </div>
-    <table style="width:100%;border-collapse:collapse;direction:rtl;text-align:right;">
-      <thead>
+  // Drop stale responses superseded by search, clear, refresh, or user switch
+  if (seq !== _capitalSeq) return;
+
+  const { items, meta } = result;
+  const bal = _parseCapitalBalanceCents(meta);
+  if (bal.present) {
+    if (bal.valid) {
+      _capitalState.balanceCents = bal.value;
+    } else if (reset) {
+      _capitalState.balanceCents = null;
+    }
+  } else if (reset && reqIncludeBalance) {
+    _capitalState.balanceCents = null;
+  }
+
+  if (reset) {
+    _capitalState.items = items;
+    _capitalState.initialized = true;
+    _capitalState.errorMessage = '';
+    _capitalState.loadMoreError = '';
+    _capitalState.needsRefresh = false;
+  } else {
+    const existingIds = new Set(
+      _capitalState.items
+        .filter(row => row && row.id !== undefined && row.id !== null)
+        .map(row => String(row.id))
+    );
+    const deduped = items.filter(row => {
+      if (!row) return false;
+      if (row.id === undefined || row.id === null) return true;
+      const key = String(row.id);
+      if (existingIds.has(key)) return false;
+      existingIds.add(key);
+      return true;
+    });
+    _capitalState.items = _capitalState.items.concat(deduped);
+    _capitalState.loadMoreError = '';
+  }
+
+  const nextCursor = (meta.next_cursor && typeof meta.next_cursor === 'object' && meta.next_cursor.created_at && meta.next_cursor.id !== undefined && meta.next_cursor.id !== null)
+    ? { created_at: String(meta.next_cursor.created_at), id: meta.next_cursor.id }
+    : null;
+  _capitalState.hasMore = meta.has_more === true && nextCursor !== null;
+  _capitalState.nextCursor = _capitalState.hasMore ? nextCursor : null;
+
+  const shouldFollowUp = reset && _capitalTrailingRefresh && !_isDashboardHidden() && !STATE.capitalCollapsed;
+  _capitalState.loading = false;
+  _capitalState.loadingMore = false;
+  _capitalInFlightPassive = false;
+  _capitalTrailingRefresh = false;
+
+  if (!_isDashboardHidden() && !STATE.capitalCollapsed) {
+    _renderCapitalSectionDOM();
+  }
+  if (shouldFollowUp) {
+    void _loadCapitalPage({ reset: true, includeBalance: true, passive: true });
+  }
+}
+
+// ─── PRINT HANDLER ───────────────────────────────────────────────────────────
+
+async function _printCapitalTreasury() {
+  if (_isPrintingCapital) return;
+  _isPrintingCapital = true;
+  const printSeq = ++_printCapitalSeq;
+  let printUsername = null;
+
+  const printBtn = document.getElementById('btnPrintCapital');
+  const origText = printBtn ? printBtn.textContent : '';
+  if (printBtn) {
+    printBtn.disabled = true;
+    printBtn.textContent = 'جاري تجهيز الطباعة...';
+  }
+
+  const _isStalePrint = () => {
+    if (printSeq !== _printCapitalSeq) return true;
+    if (printUsername === null) return false;
+    if (_activeUsername !== printUsername) return true;
+    try {
+      return _currentUsername() !== printUsername;
+    } catch {
+      return true;
+    }
+  };
+
+  try {
+    printUsername = _currentUsername();
+    const appliedSearch = _capitalState.appliedSearch || '';
+    const rows = await DashboardRepository.getCapitalPrintTransactions({ search: appliedSearch });
+
+    if (_isStalePrint()) return;
+
+    if (!rows || rows.length === 0) {
+      alert('لا توجد حركات للطباعة في سجل الخزنة الرئيسية');
+      return;
+    }
+
+    let tableRows = '';
+    let totalInCents = 0;
+    let totalOutCents = 0;
+
+    for (const t of rows) {
+      if (!t) continue;
+      const isDeposit = t.type === TREASURY_ENTRY_TYPE.DEPOSIT;
+      const rawAmount = t.amount;
+      let rawCents;
+      if (typeof rawAmount === 'number') {
+        if (!Number.isSafeInteger(rawAmount)) {
+          throw new Error('❌ بيانات الطباعة غير صالحة: مبلغ غير صحيح أو غير آمن');
+        }
+        rawCents = rawAmount;
+      } else if (typeof rawAmount === 'string') {
+        const trimmedAmount = rawAmount.trim();
+        if (!/^-?\d+$/.test(trimmedAmount)) {
+          throw new Error('❌ بيانات الطباعة غير صالحة: مبلغ غير صحيح');
+        }
+        rawCents = Number(trimmedAmount);
+        if (!Number.isSafeInteger(rawCents)) {
+          throw new Error('❌ بيانات الطباعة غير صالحة: مبلغ غير آمن');
+        }
+      } else {
+        throw new Error('❌ بيانات الطباعة غير صالحة: مبلغ مفقود أو غير صحيح');
+      }
+
+      if (isDeposit) {
+        totalInCents += rawCents;
+        if (!Number.isSafeInteger(totalInCents)) {
+          throw new Error('❌ إجمالي الإيداعات يتجاوز النطاق الرقمي الآمن');
+        }
+      } else {
+        totalOutCents += rawCents;
+        if (!Number.isSafeInteger(totalOutCents)) {
+          throw new Error('❌ إجمالي السحوبات يتجاوز النطاق الرقمي الآمن');
+        }
+      }
+
+      const amountStr = `${isDeposit ? '+' : '-'}${Money.fmtCents(rawCents)}`;
+      const typeLabel = isDeposit ? 'إيداع' : 'سحب';
+
+      tableRows += `
         <tr>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #000;font-size:9pt;text-align:center;">التاريخ</th>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #000;font-size:9pt;text-align:center;">النوع</th>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #000;font-size:9pt;text-align:center;">المبلغ</th>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #000;font-size:9pt;text-align:right;">الملاحظات / البيان</th>
-          <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #000;font-size:9pt;text-align:center;">المسؤول</th>
-        </tr>
-      </thead>
-      <tbody>${tableRows}</tbody>
-    </table>`;
+          <td style="padding:6px;border:1px solid #000;text-align:center;">${_esc(t.date)}</td>
+          <td style="padding:6px;border:1px solid #000;text-align:center;">${_esc(typeLabel)}</td>
+          <td style="padding:6px;border:1px solid #000;text-align:center;font-weight:700;">${_esc(amountStr)}</td>
+          <td style="padding:6px;border:1px solid #000;text-align:right;">${_esc(t.note)}</td>
+          <td style="padding:6px;border:1px solid #000;text-align:center;">${_esc(t.created_by)}</td>
+        </tr>`;
+    }
 
-  printHTML(buildPrintDocument({
-    title: 'طباعة كشف الخزنة الرئيسية',
-    body,
-    orientation: 'portrait',
-  }), { id: 'capital-print-iframe' });
+    const netCents = totalInCents - totalOutCents;
+    if (!Number.isSafeInteger(netCents)) {
+      throw new Error('❌ صافي الرصيد يتجاوز النطاق الرقمي الآمن');
+    }
+
+    if (_isStalePrint()) return;
+
+    const now = new Date();
+    const dateStr = now.toLocaleDateString('ar-EG', { dateStyle: 'full' });
+    const timeStr = now.toLocaleTimeString('ar-EG', { timeStyle: 'short' });
+    const searchBanner = appliedSearch
+      ? `<p style="margin:4px 0 0;color:#374151;font-size:9pt;">تصفية البحث المطبقة: ${_esc(appliedSearch)}</p>`
+      : '';
+
+    const body = `
+      <div style="text-align:center;margin-bottom:16px;border-bottom:2px solid #1e3a8a;padding-bottom:10px;">
+        <h2 style="margin:0;color:#1e3a8a;font-size:16pt;">كشف حساب الخزنة الرئيسية (رأس المال الخاص)</h2>
+        <p style="margin:4px 0 0;color:#6b7280;font-size:9pt;">تاريخ الطباعة: ${_esc(dateStr)} — ${_esc(timeStr)}</p>
+        ${searchBanner}
+      </div>
+      <div style="display:flex;gap:12px;margin-bottom:14px;direction:rtl;">
+        <div style="flex:1;border:1px solid #cbd5e1;border-radius:6px;padding:8px;text-align:center;">
+          <div style="font-size:8pt;color:#6b7280;">إجمالي الإيداعات</div>
+          <div style="font-size:13pt;font-weight:800;color:#059669;">+${_esc(Money.fmtCents(totalInCents))} ج.م</div>
+        </div>
+        <div style="flex:1;border:1px solid #cbd5e1;border-radius:6px;padding:8px;text-align:center;">
+          <div style="font-size:8pt;color:#6b7280;">إجمالي السحوبات</div>
+          <div style="font-size:13pt;font-weight:800;color:#dc2626;">-${_esc(Money.fmtCents(totalOutCents))} ج.م</div>
+        </div>
+        <div style="flex:1;border:1px solid #cbd5e1;border-radius:6px;padding:8px;text-align:center;background-color:#f1f5f9;">
+          <div style="font-size:8pt;color:#6b7280;">صافي الرصيد الحالي</div>
+          <div style="font-size:13pt;font-weight:800;color:#1e3a8a;">${_esc(Money.fmtCents(netCents))} ج.م</div>
+        </div>
+      </div>
+      <table style="width:100%;border-collapse:collapse;direction:rtl;text-align:right;">
+        <thead>
+          <tr>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #000;font-size:9pt;text-align:center;">التاريخ</th>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #000;font-size:9pt;text-align:center;">النوع</th>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #000;font-size:9pt;text-align:center;">المبلغ</th>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #000;font-size:9pt;text-align:right;">الملاحظات / البيان</th>
+            <th style="background:#1e3a8a;color:#fff;padding:8px;border:1px solid #000;font-size:9pt;text-align:center;">المسؤول</th>
+          </tr>
+        </thead>
+        <tbody>${tableRows}</tbody>
+      </table>`;
+
+    printHTML(buildPrintDocument({
+      title: 'طباعة كشف الخزنة الرئيسية',
+      body,
+      orientation: 'portrait',
+    }), { id: 'capital-print-iframe' });
+  } catch (err) {
+    if (_isStalePrint()) return;
+    alert(err?.message || '❌ تعذر تحميل حركات الخزنة الرئيسية للطباعة');
+  } finally {
+    if (printSeq === _printCapitalSeq) {
+      _isPrintingCapital = false;
+      if (printBtn) {
+        printBtn.disabled = false;
+        printBtn.textContent = origText;
+      }
+    }
+  }
 }
 
 // ─── CAPITAL TREASURY MODAL OPERATIONS ────────────────────────────────────────
@@ -1543,7 +2130,6 @@ async function _saveCapitalTransactionFromModal() {
     const username = _currentUsername();
     await _addCapitalTransaction(username, _modalTransactionType, amount, note, date);
     _closeCapitalModal();
-    await _refreshDashboard();
   } catch (err) {
     if (msgEl) { msgEl.textContent = err.message || '❌ حدث خطأ غير متوقع'; msgEl.classList.remove('hidden'); }
   } finally {
@@ -1598,43 +2184,54 @@ function _attachListeners() {
     const id = e.target.id;
     const action = e.target.dataset.action;
 
-    // Quick range filters
-    if (id === 'btnRangeDay') {
-      _setQuickFilterRange('day');
+    // Quick range filters (affect only the 3 API cards + Net Profit)
+    const quickMap = {
+      btnRangeDay: 'day',
+      btnRangeWeek: 'week',
+      btnRangeMonth: 'month',
+      btnRangeAll: '',
+    };
+    if (Object.prototype.hasOwnProperty.call(quickMap, id)) {
+      const nextRange = quickMap[id];
+      const { from: nextFrom, to: nextTo } = _computeQuickFilterRange(nextRange);
+      _setFilterMessage('');
+      if (
+        STATE.quickRange === nextRange &&
+        STATE.from === nextFrom &&
+        STATE.to === nextTo &&
+        _periodStatsState.status === 'ready' &&
+        _periodStatsState.loadedKey === _buildPeriodKey(nextFrom, nextTo)
+      ) {
+        _syncQuickRangeButtons();
+        return;
+      }
+      STATE.quickRange = nextRange;
+      STATE.from = nextFrom;
+      STATE.to = nextTo;
       _syncQuickRangeButtons();
-      await _refreshDashboard();
-      return;
-    }
-    if (id === 'btnRangeWeek') {
-      _setQuickFilterRange('week');
-      _syncQuickRangeButtons();
-      await _refreshDashboard();
-      return;
-    }
-    if (id === 'btnRangeMonth') {
-      _setQuickFilterRange('month');
-      _syncQuickRangeButtons();
-      await _refreshDashboard();
-      return;
-    }
-    if (id === 'btnRangeAll') {
-      _setQuickFilterRange('');
-      _syncQuickRangeButtons();
-      await _refreshDashboard();
+      await _refreshPeriodCards();
       return;
     }
 
-    // Apply manual range filter
+    // Apply manual range filter (strict validation before mutating STATE or fetching)
     if (id === 'btnApplyManualDate') {
-      STATE.from = document.getElementById('dashFromDate')?.value || '';
-      STATE.to = document.getElementById('dashToDate')?.value || '';
+      const rawFrom = document.getElementById('dashFromDate')?.value || '';
+      const rawTo = document.getElementById('dashToDate')?.value || '';
+      const check = _validateManualDateRange(rawFrom, rawTo);
+      if (!check.valid) {
+        _setFilterMessage(check.message);
+        return;
+      }
+      _setFilterMessage('');
+      STATE.from = check.from;
+      STATE.to = check.to;
       STATE.quickRange = 'manual';
       _syncQuickRangeButtons();
-      await _refreshDashboard();
+      await _refreshPeriodCards();
       return;
     }
 
-    // Collapsible capital header
+    // Collapsible capital header (lazy-loads on first expansion or when refresh is pending)
     const capitalHeader = e.target.closest('#capitalHeader');
     if (capitalHeader) {
       STATE.capitalCollapsed = !STATE.capitalCollapsed;
@@ -1642,12 +2239,59 @@ function _attachListeners() {
       const arrow = document.getElementById('svgCollapseArrow');
       if (content) content.classList.toggle('hidden', STATE.capitalCollapsed);
       if (arrow) {
-        if (STATE.capitalCollapsed) {
-          arrow.style.transform = 'rotate(180deg)';
+        arrow.style.transform = STATE.capitalCollapsed ? 'rotate(180deg)' : 'rotate(0deg)';
+      }
+      if (!STATE.capitalCollapsed) {
+        if (!_capitalState.initialized || _capitalState.needsRefresh) {
+          await _loadCapitalPage({ reset: true, includeBalance: true });
         } else {
-          arrow.style.transform = 'rotate(0deg)';
+          _renderCapitalSectionDOM();
         }
       }
+      return;
+    }
+
+    // Capital explicit search button
+    if (id === 'btnCapitalSearch') {
+      const searchInput = document.getElementById('capitalSearchInput');
+      if (searchInput) {
+        _capitalState.draftSearch = searchInput.value || '';
+      }
+      const nextSearch = (_capitalState.draftSearch || '').trim();
+      if (
+        _capitalState.initialized &&
+        !_capitalState.needsRefresh &&
+        !_capitalState.errorMessage &&
+        nextSearch === _capitalState.appliedSearch
+      ) {
+        return;
+      }
+      _capitalState.appliedSearch = nextSearch;
+      await _loadCapitalPage({ reset: true, includeBalance: _capitalState.balanceCents === null });
+      return;
+    }
+
+    // Capital clear search button
+    if (id === 'btnCapitalClearSearch') {
+      const searchInput = document.getElementById('capitalSearchInput');
+      if (searchInput) searchInput.value = '';
+      _capitalState.draftSearch = '';
+      if (
+        _capitalState.initialized &&
+        !_capitalState.needsRefresh &&
+        !_capitalState.errorMessage &&
+        _capitalState.appliedSearch === ''
+      ) {
+        return;
+      }
+      _capitalState.appliedSearch = '';
+      await _loadCapitalPage({ reset: true, includeBalance: _capitalState.balanceCents === null });
+      return;
+    }
+
+    // Capital progressive load more button
+    if (id === 'btnLoadMoreCapital') {
+      await _loadCapitalPage({ reset: false, includeBalance: false });
       return;
     }
 
@@ -1669,49 +2313,75 @@ function _attachListeners() {
       return;
     }
 
-    // Delete capital entry
+    // Delete capital entry (with explicit error handling and double-click guard)
     if (action === 'delete-capital') {
       if (!confirm('هل تريد حذف هذه الحركة من سجل الخزنة الرئيسية؟')) return;
       const entryId = e.target.dataset.id;
-      if (entryId) {
+      if (!entryId) return;
+      const btn = e.target;
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
         await _deleteCapitalTransaction(_currentUsername(), entryId);
-        await _refreshDashboard();
+      } catch (err) {
+        alert(err?.message || '❌ تعذر حذف الحركة من سجل الخزنة الرئيسية');
+      } finally {
+        btn.disabled = false;
       }
       return;
     }
 
-    // Print capital treasury
+    // Print capital treasury (fetches all matching records from server)
     if (id === 'btnPrintCapital') {
-      _printCapitalTreasury();
+      await _printCapitalTreasury();
       return;
     }
   });
 
-  // Search filter typing - scoped strictly inside #dashboardPage
-  document.addEventListener('input', async (e) => {
+  // Search input typing — updates draft state ONLY, sends NO network request
+  document.addEventListener('input', (e) => {
     const dashboardRoot = e.target.closest('#dashboardPage') || e.target.closest('#dashCapitalModal');
     if (!dashboardRoot) return;
 
     if (e.target.id === 'capitalSearchInput') {
-      STATE.searchQuery = e.target.value || '';
-      await _renderCapitalTreasury(_currentUsername());
+      _capitalState.draftSearch = e.target.value || '';
     }
   });
 
-  // External sync events - these are window events but guarded by visibility checks inside
-  const refreshDashboardIfVisible = async (event = null) => {
-    const page = document.getElementById('dashboardPage');
-    if (page && !page.classList.contains('hidden')) {
-      const options = event?.detail?.passive === true ? { passive: true } : {};
-      await _refreshDashboard(options);
+  // External sync events - independent refresh per domain, guarded by visibility
+  const _syncOptions = (event) => (event?.detail?.passive === true ? { passive: true } : {});
+
+  const refreshCapitalIfVisible = async (event = null) => {
+    if (_isDashboardHidden() || STATE.capitalCollapsed) {
+      if (_capitalState.initialized) {
+        _capitalState.needsRefresh = true;
+      }
+      return;
+    }
+    const passive = event?.detail?.passive === true;
+    await _loadCapitalPage({ reset: true, includeBalance: true, passive });
+  };
+
+  const refreshPendingIfVisible = async (event = null) => {
+    if (!_isDashboardHidden()) {
+      await _refreshPendingCard(_syncOptions(event));
     }
   };
 
-  window.addEventListener('capital:changed', refreshDashboardIfVisible);
-  window.addEventListener(DOMAIN_EVENT.RECEIPTS_CHANGED, refreshDashboardIfVisible);
-  window.addEventListener(DOMAIN_EVENT.TREASURY_CHANGED, refreshDashboardIfVisible);
-  window.addEventListener(DOMAIN_EVENT.OFFICES_CHANGED, refreshDashboardIfVisible);
-  window.addEventListener(DOMAIN_EVENT.OWNERS_CHANGED, refreshDashboardIfVisible);
+  const refreshFinancialIfVisible = async (event = null) => {
+    if (!_isDashboardHidden()) {
+      const options = _syncOptions(event);
+      await Promise.all([
+        _refreshPeriodCards(options),
+        _refreshPendingCard(options),
+      ]);
+    }
+  };
+
+  window.addEventListener('capital:changed', refreshCapitalIfVisible);
+  window.addEventListener(DOMAIN_EVENT.OWNERS_CHANGED, refreshPendingIfVisible);
+  window.addEventListener(DOMAIN_EVENT.RECEIPTS_CHANGED, refreshFinancialIfVisible);
+  window.addEventListener(DOMAIN_EVENT.TREASURY_CHANGED, refreshFinancialIfVisible);
 }
 
 // ─── INITIALIZATION ───────────────────────────────────────────────────────────
@@ -1722,9 +2392,32 @@ export async function initDashboardPage() {
     return;
   }
 
+  if (_activeUsername !== session.username) {
+    _resetSectionStates();
+    _activeUsername = session.username;
+  }
+
   _injectIsolatedStyles();
   _renderShell();
   _attachListeners();
   _syncQuickRangeButtons();
-  await _refreshDashboard();
+  _renderSummaryCards();
+
+  const tasks = [
+    _refreshPeriodCards(),
+    _refreshPendingCard(),
+  ];
+
+  // Lazy-load Capital Treasury: never request the transaction list while collapsed.
+  if (!STATE.capitalCollapsed) {
+    if (!_capitalState.initialized || _capitalState.needsRefresh) {
+      tasks.push(_loadCapitalPage({ reset: true, includeBalance: true }));
+    } else {
+      _renderCapitalSectionDOM();
+    }
+  } else {
+    _renderCapitalSectionDOM();
+  }
+
+  await Promise.all(tasks);
 }
