@@ -231,10 +231,10 @@ function defaultSummary(overrides = {}) {
       total_card_payouts_cents: 100000,
       office_collections_cents: 250000,
       expenses_and_salaries_cents: 50000,
-      pending_amounts_cents: 999999, // Must NOT be used by Phase 2 for Card 5
+      pending_amounts_cents: 12500, // Phase 4A: authoritative server-side pending amounts (125.00 EGP)
       ...overrides,
     },
-    meta: { from_date: null, to_date: null, unit: 'cents' },
+    meta: { from_date: null, to_date: null, unit: 'cents', scope: 'all' },
   };
 }
 
@@ -296,10 +296,15 @@ test('1. Quick filters (day, week, month, all), manual range, and URL path corre
   assert.ok(!tracker.summaryCalls()[0].url.includes('/api/api/'), 'Must not double-prefix /api/');
   assert.ok(tracker.summaryCalls()[0].url.endsWith('/api/stats/dashboard-summary.php'));
 
-  // Pending Amounts comes from existing calculation (125.00), NOT API pending_amounts_cents (9999.99)
+  // Phase 4A: Pending Amounts comes directly from server pending_amounts_cents (125.00) with ZERO owner/ledger fan-out
   let vals = getCardValues(elementsById.get('dashboardStatsGrid').innerHTML);
-  assert.ok(vals[4].includes('125.00'), 'Card 5 must preserve existing Pending Amounts source');
-  assert.ok(!vals[4].includes('9999.99'), 'Card 5 must NOT switch to API pending_amounts_cents in Phase 2');
+  assert.ok(vals[4].includes('125.00'), 'Card 5 must display server pending_amounts_cents');
+  assert.equal(tracker.ownerCalls().length, 0, 'Initial load must NOT fetch vehicleOwners/list.php');
+  assert.equal(
+    tracker.calls.filter((c) => c.url.includes('vehicle-ledger') || c.url.includes('ledger')).length,
+    0,
+    'Initial load must NOT fetch vehicle-ledger/list.php'
+  );
 
   // Phase 3: Capital Treasury starts collapsed and MUST NOT fetch on initial Dashboard load
   assert.equal(tracker.capitalCalls().length, 0, 'Collapsed Capital Treasury must NOT fetch on initial load');
@@ -307,36 +312,38 @@ test('1. Quick filters (day, week, month, all), manual range, and URL path corre
   assert.equal(tracker.capitalCalls().length, 1);
   assert.ok(elementsById.get('capitalBalanceVal').textContent.includes('7500.00'));
 
-  const ownersAfterInit = tracker.ownerCalls().length;
   const capitalAfterInit = tracker.capitalCalls().length;
 
-  // Day filter
+  // Day filter -> scope=period (skips pending SQL)
   tracker.reset();
   await dispatchDocClick('btnRangeDay');
   assert.equal(tracker.summaryCalls().length, 1);
   const dayUrl = new URL(tracker.summaryCalls()[0].url, 'http://localhost');
   assert.equal(dayUrl.searchParams.get('from_date'), today);
   assert.equal(dayUrl.searchParams.get('to_date'), today);
+  assert.equal(dayUrl.searchParams.get('scope'), 'period', 'Day filter must request scope=period');
   assert.equal(tracker.ownerCalls().length, 0, 'Day filter must NOT reload Pending Amounts');
   assert.equal(tracker.capitalCalls().length, 0, 'Day filter must NOT reload Capital Treasury');
 
-  // Week filter (last 7 days inclusive of today)
+  // Week filter (last 7 days inclusive of today) -> scope=period
   tracker.reset();
   await dispatchDocClick('btnRangeWeek');
   assert.equal(tracker.summaryCalls().length, 1);
   const weekUrl = new URL(tracker.summaryCalls()[0].url, 'http://localhost');
   assert.equal(weekUrl.searchParams.get('from_date'), shiftIso(today, -6));
   assert.equal(weekUrl.searchParams.get('to_date'), today);
+  assert.equal(weekUrl.searchParams.get('scope'), 'period');
   assert.equal(tracker.ownerCalls().length, 0);
   assert.equal(tracker.capitalCalls().length, 0);
 
-  // Month filter (last 30 days inclusive of today)
+  // Month filter (last 30 days inclusive of today) -> scope=period
   tracker.reset();
   await dispatchDocClick('btnRangeMonth');
   assert.equal(tracker.summaryCalls().length, 1);
   const monthUrl = new URL(tracker.summaryCalls()[0].url, 'http://localhost');
   assert.equal(monthUrl.searchParams.get('from_date'), shiftIso(today, -29));
   assert.equal(monthUrl.searchParams.get('to_date'), today);
+  assert.equal(monthUrl.searchParams.get('scope'), 'period');
   assert.equal(tracker.ownerCalls().length, 0);
   assert.equal(tracker.capitalCalls().length, 0);
 
@@ -345,15 +352,19 @@ test('1. Quick filters (day, week, month, all), manual range, and URL path corre
   await dispatchDocClick('btnRangeMonth');
   assert.equal(tracker.summaryCalls().length, 0, 'Clicking active ready quick filter must not resend request');
 
-  // All filter (no date params)
+  // All filter (no date params, scope=period)
   tracker.reset();
   await dispatchDocClick('btnRangeAll');
   assert.equal(tracker.summaryCalls().length, 1);
-  assert.ok(tracker.summaryCalls()[0].url.endsWith('/api/stats/dashboard-summary.php'));
+  const allUrl = new URL(tracker.summaryCalls()[0].url, 'http://localhost');
+  assert.ok(allUrl.pathname.endsWith('/api/stats/dashboard-summary.php'));
+  assert.equal(allUrl.searchParams.get('from_date'), null);
+  assert.equal(allUrl.searchParams.get('to_date'), null);
+  assert.equal(allUrl.searchParams.get('scope'), 'period');
   assert.equal(tracker.ownerCalls().length, 0);
   assert.equal(tracker.capitalCalls().length, 0);
 
-  // Valid manual range (applies only on Apply)
+  // Valid manual range (applies only on Apply) -> scope=period
   tracker.reset();
   elementsById.get('dashFromDate').value = '2026-12-01';
   elementsById.get('dashToDate').value = '2026-12-15';
@@ -363,10 +374,11 @@ test('1. Quick filters (day, week, month, all), manual range, and URL path corre
   const manualUrl = new URL(tracker.summaryCalls()[0].url, 'http://localhost');
   assert.equal(manualUrl.searchParams.get('from_date'), '2026-12-01');
   assert.equal(manualUrl.searchParams.get('to_date'), '2026-12-15');
+  assert.equal(manualUrl.searchParams.get('scope'), 'period');
   assert.equal(tracker.ownerCalls().length, 0);
   assert.equal(tracker.capitalCalls().length, 0);
   assert.ok(elementsById.get('dashFilterMsg').classList.contains('hidden'));
-  assert.ok(ownersAfterInit > 0 && capitalAfterInit > 0);
+  assert.ok(capitalAfterInit > 0);
 });
 
 test('2. Manual date validation rejects incomplete and reversed ranges without changing state or calling API', async () => {
@@ -446,12 +458,12 @@ test('3. Integer-cents Net Profit arithmetic: positive, zero, negative, and exac
 
 test('4. API failure and malformed/missing/non-integer metrics show honest error without 0.00', async () => {
   const badResponses = [
-    { label: 'HTTP 500', resp: () => jsonResp({ success: false, message: 'خطأ في الخادم' }, 500) },
-    { label: 'success false', resp: () => jsonResp({ success: false, message: 'فشل الطلب' }, 200) },
-    { label: 'missing card payouts', resp: () => jsonResp({ success: true, data: { office_collections_cents: 100, expenses_and_salaries_cents: 50 } }) },
-    { label: 'null office collections', resp: () => jsonResp(defaultSummary({ office_collections_cents: null })) },
-    { label: 'string expenses', resp: () => jsonResp(defaultSummary({ expenses_and_salaries_cents: '5000' })) },
-    { label: 'float payouts', resp: () => jsonResp(defaultSummary({ total_card_payouts_cents: 100.5 })) },
+    { label: 'HTTP 500', expectPendingIntact: false, resp: () => jsonResp({ success: false, message: 'خطأ في الخادم' }, 500) },
+    { label: 'success false', expectPendingIntact: false, resp: () => jsonResp({ success: false, message: 'فشل الطلب' }, 200) },
+    { label: 'missing card payouts', expectPendingIntact: false, resp: () => jsonResp({ success: true, data: { office_collections_cents: 100, expenses_and_salaries_cents: 50 } }) },
+    { label: 'null office collections', expectPendingIntact: true, resp: () => jsonResp(defaultSummary({ office_collections_cents: null })) },
+    { label: 'string expenses', expectPendingIntact: true, resp: () => jsonResp(defaultSummary({ expenses_and_salaries_cents: '5000' })) },
+    { label: 'float payouts', expectPendingIntact: true, resp: () => jsonResp(defaultSummary({ total_card_payouts_cents: 100.5 })) },
   ];
 
   for (const bad of badResponses) {
@@ -463,8 +475,12 @@ test('4. API failure and malformed/missing/non-integer metrics show honest error
       assert.equal(vals[i], '—', `${bad.label}: card ${i + 1} must show '—'`);
       assert.ok(!vals[i].includes('0.00'), `${bad.label}: card ${i + 1} must NOT fabricate 0.00`);
     }
-    // Pending Amounts & Capital Treasury remain completely intact
-    assert.ok(vals[4].includes('125.00'), `${bad.label}: Pending Amounts must remain unaffected`);
+    if (bad.expectPendingIntact) {
+      assert.ok(vals[4].includes('125.00'), `${bad.label}: valid pending_amounts_cents must remain intact independently`);
+    } else {
+      assert.equal(vals[4], '—', `${bad.label}: Card 5 must show '—', never fabricated 0.00`);
+      assert.ok(!vals[4].includes('0.00'), `${bad.label}: Card 5 must NOT fabricate 0.00`);
+    }
     assert.ok(elementsById.get('capitalBalanceVal').textContent.includes('7500.00'), `${bad.label}: Capital Treasury must remain unaffected`);
   }
 });
@@ -517,12 +533,13 @@ test('6. Passive sync event propagation, per-domain event isolation, and indepen
   const tracker = createFetchTracker(makeDefaultHandler());
   await initDashboardPage();
 
-  // Passive treasury:changed propagates X-Background-Poll: 1 and does NOT reload Capital Treasury
+  // Passive treasury:changed triggers ONE default scope=all summary call (no owner/ledger/capital calls)
   tracker.reset();
   await dispatchWinEvent('treasury:changed', { passive: true });
   assert.equal(tracker.summaryCalls().length, 1);
   assert.equal(tracker.summaryCalls()[0].headers['X-Background-Poll'], '1');
-  assert.equal(tracker.ownerCalls().length, 1);
+  assert.ok(!tracker.summaryCalls()[0].url.includes('scope=period'), 'treasury:changed must include pending (scope=all)');
+  assert.equal(tracker.ownerCalls().length, 0, 'treasury:changed must NOT call vehicleOwners/list.php');
   assert.equal(tracker.capitalCalls().length, 0, 'treasury:changed must NOT reload Capital Treasury');
 
   // capital:changed reloads Capital Treasury ONLY
@@ -532,17 +549,19 @@ test('6. Passive sync event propagation, per-domain event isolation, and indepen
   assert.equal(tracker.summaryCalls().length, 0);
   assert.equal(tracker.ownerCalls().length, 0);
 
-  // owners:changed reloads Pending Amounts ONLY
+  // owners:changed reloads Pending Amounts ONLY via scope=pending (ZERO vehicleOwners/vehicle-ledger calls)
   tracker.reset();
   await dispatchWinEvent('owners:changed', { passive: true });
-  assert.equal(tracker.ownerCalls().length, 1);
-  assert.equal(tracker.summaryCalls().length, 0);
+  assert.equal(tracker.summaryCalls().length, 1);
+  assert.equal(tracker.summaryCalls()[0].headers['X-Background-Poll'], '1');
+  assert.equal(new URL(tracker.summaryCalls()[0].url, 'http://localhost').searchParams.get('scope'), 'pending');
+  assert.equal(tracker.ownerCalls().length, 0);
   assert.equal(tracker.capitalCalls().length, 0);
 
-  // Pending Amounts failure affects Card 5 ONLY
+  // Pending Amounts failure (scope=pending) affects Card 5 ONLY
   createFetchTracker(async (u) => {
-    if (u.includes('vehicleOwners') || u.includes('owners')) {
-      return jsonResp({ success: false, message: 'فشل العملاء' }, 500);
+    if (u.includes('/stats/dashboard-summary.php') && u.includes('scope=pending')) {
+      return jsonResp({ success: false, message: 'فشل المبالغ المعلقة' }, 500);
     }
     return makeDefaultHandler()(u);
   });
@@ -657,7 +676,7 @@ test('9. User switch resets filters/search and drops previous-user in-flight res
     }
     if (u.includes('/stats/dashboard-summary.php')) {
       if (activeFetchUser === 'hold-userA') return oldSum.promise;
-      return jsonResp(defaultSummary({ office_collections_cents: 30000, total_card_payouts_cents: 0, expenses_and_salaries_cents: 0 }));
+      return jsonResp(defaultSummary({ office_collections_cents: 30000, total_card_payouts_cents: 0, expenses_and_salaries_cents: 0, pending_amounts_cents: 4500 }));
     }
     if (u.includes('vehicleOwners') || u.includes('owners')) {
       if (activeFetchUser === 'hold-userA') return oldPend.promise;
@@ -709,7 +728,7 @@ test('9. User switch resets filters/search and drops previous-user in-flight res
   assert.ok(!tracker.capitalCalls()[0].url.includes('search='), 'New user capital request must NOT carry previous user search');
 
   // Previous user's slow responses resolve LAST -> must be dropped!
-  oldSum.resolve(jsonResp(defaultSummary({ office_collections_cents: 99900, total_card_payouts_cents: 0, expenses_and_salaries_cents: 0 })));
+  oldSum.resolve(jsonResp(defaultSummary({ office_collections_cents: 99900, total_card_payouts_cents: 0, expenses_and_salaries_cents: 0, pending_amounts_cents: 88800 })));
   oldPend.resolve(jsonResp({ success: true, data: [{ id: 1, username: 'userA', name: 'عميل أ', deleted_at: null }] }));
   oldCap.resolve(jsonResp({
     success: true,
@@ -756,12 +775,13 @@ test('10. Unsafe integer cents, active quick-filter retry, receipts:changed, and
   assert.equal(tracker.summaryCalls().length, 1, 'Clicking active quick filter in error state must retry');
   assert.ok(getCardValues(elementsById.get('dashboardStatsGrid').innerHTML)[2].includes('2500.00'));
 
-  // receipts:changed refreshes period + pending ONLY (not capital)
+  // receipts:changed refreshes period + pending in ONE scope=all request (zero owner/ledger/capital calls)
   tracker.reset();
   await dispatchWinEvent('receipts:changed', { passive: true });
   assert.equal(tracker.summaryCalls().length, 1);
   assert.equal(tracker.summaryCalls()[0].headers['X-Background-Poll'], '1');
-  assert.equal(tracker.ownerCalls().length, 1);
+  assert.ok(!tracker.summaryCalls()[0].url.includes('scope=period'), 'receipts:changed must include pending (scope=all)');
+  assert.equal(tracker.ownerCalls().length, 0);
   assert.equal(tracker.capitalCalls().length, 0, 'receipts:changed must NOT reload Capital Treasury');
 
   // Invalid manual date leaves applied STATE unchanged (verified via subsequent sync request)
@@ -912,4 +932,341 @@ test('13. Capital create and delete each trigger exactly ONE capital refresh (ze
   } finally {
     globalThis.confirm = origConfirm;
   }
+});
+
+test('14. Phase 4A: pending_amounts_cents validation, error isolation, back-to-back event dedup & priority', async () => {
+  // 1. Invalid / missing / unsafe / negative pending_amounts_cents must show '—' WITHOUT breaking Cards 1-4 or fabricating 0.00
+  for (const bad of [
+    {
+      label: 'missing',
+      data: { total_card_payouts_cents: 10000, office_collections_cents: 25000, expenses_and_salaries_cents: 5000 },
+      expectedCards: ['100.00 <span>ج.م</span>', '50.00 <span>ج.م</span>', '250.00 <span>ج.م</span>', '100.00 <span>ج.م</span>'],
+    },
+    {
+      label: 'null',
+      data: defaultSummary({ pending_amounts_cents: null }).data,
+      expectedCards: ['1000.00 <span>ج.م</span>', '500.00 <span>ج.م</span>', '2500.00 <span>ج.م</span>', '1000.00 <span>ج.م</span>'],
+    },
+    {
+      label: 'string',
+      data: defaultSummary({ pending_amounts_cents: '12500' }).data,
+      expectedCards: ['1000.00 <span>ج.م</span>', '500.00 <span>ج.م</span>', '2500.00 <span>ج.م</span>', '1000.00 <span>ج.م</span>'],
+    },
+    {
+      label: 'float',
+      data: defaultSummary({ pending_amounts_cents: 125.5 }).data,
+      expectedCards: ['1000.00 <span>ج.م</span>', '500.00 <span>ج.م</span>', '2500.00 <span>ج.م</span>', '1000.00 <span>ج.م</span>'],
+    },
+    {
+      label: 'negative',
+      data: defaultSummary({ pending_amounts_cents: -100 }).data,
+      expectedCards: ['1000.00 <span>ج.م</span>', '500.00 <span>ج.م</span>', '2500.00 <span>ج.م</span>', '1000.00 <span>ج.م</span>'],
+    },
+    {
+      label: 'unsafe int',
+      data: defaultSummary({ pending_amounts_cents: Number.MAX_SAFE_INTEGER + 1 }).data,
+      expectedCards: ['1000.00 <span>ج.م</span>', '500.00 <span>ج.م</span>', '2500.00 <span>ج.م</span>', '1000.00 <span>ج.م</span>'],
+    },
+  ]) {
+    const tracker = createFetchTracker(makeDefaultHandler(() => jsonResp({ success: true, data: bad.data })));
+    await initDashboardPage();
+    const vals = getCardValues(elementsById.get('dashboardStatsGrid').innerHTML);
+    assert.equal(vals[4], '—', `${bad.label}: Card 5 must show '—'`);
+    assert.ok(!vals[4].includes('0.00'), `${bad.label}: Card 5 must NOT fabricate 0.00`);
+    assert.deepEqual(vals.slice(0, 4), bad.expectedCards, `${bad.label}: Cards 1-4 must match exact expected amounts`);
+    assert.equal(tracker.ownerCalls().length, 0);
+  }
+
+  // Zero pending_amounts_cents is valid and displays 0.00
+  createFetchTracker(makeDefaultHandler(() => jsonResp(defaultSummary({ pending_amounts_cents: 0 }))));
+  await initDashboardPage();
+  assert.ok(getCardValues(elementsById.get('dashboardStatsGrid').innerHTML)[4].includes('0.00'));
+
+  // 2. Back-to-back treasury:changed + owners:changed triggers ONE scope=all request (zero duplicate burst)
+  const slowAll = deferred();
+  let hold = false;
+  const tracker = createFetchTracker(makeDefaultHandler(async (u) => {
+    if (hold && u.includes('/stats/dashboard-summary.php')) return slowAll.promise;
+    return jsonResp(defaultSummary());
+  }));
+  await initDashboardPage();
+  tracker.reset();
+  hold = true;
+  const pTr = dispatchWinEvent('treasury:changed');
+  const pOw = dispatchWinEvent('owners:changed');
+  assert.equal(tracker.summaryCalls().length, 1, 'Back-to-back treasury:changed + owners:changed must send ONE request');
+  assert.equal(tracker.ownerCalls().length, 0);
+  slowAll.resolve(jsonResp(defaultSummary({ pending_amounts_cents: 33300 })));
+  await Promise.all([pTr, pOw]);
+  assert.ok(getCardValues(elementsById.get('dashboardStatsGrid').innerHTML)[4].includes('333.00'));
+
+  // 3. Passive owners:changed arriving during foreground scope=all queues ONE trailing passive scope=pending refresh
+  const fgAll = deferred();
+  const trailingPend = deferred();
+  let seqNum = 0;
+  hold = true;
+  tracker.reset();
+  createFetchTracker(makeDefaultHandler(async (u, init) => {
+    if (u.includes('/stats/dashboard-summary.php')) {
+      seqNum += 1;
+      if (seqNum === 1) return fgAll.promise;
+      assert.equal(new URL(u, 'http://localhost').searchParams.get('scope'), 'pending');
+      assert.equal(init.headers['X-Background-Poll'], '1');
+      return trailingPend.promise;
+    }
+    return jsonResp({ success: true, data: [] });
+  }));
+  const pFgAll = dispatchWinEvent('treasury:changed');
+  const pPassOw = dispatchWinEvent('owners:changed', { passive: true });
+  fgAll.resolve(jsonResp(defaultSummary({ pending_amounts_cents: 11100 })));
+  await Promise.all([pFgAll, pPassOw]);
+  trailingPend.resolve(jsonResp({ success: true, data: { pending_amounts_cents: 44400 }, meta: { scope: 'pending', unit: 'cents' } }));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(seqNum, 2, 'Passive owners:changed during foreground scope=all must run ONE trailing passive scope=pending');
+  assert.ok(getCardValues(elementsById.get('dashboardStatsGrid').innerHTML)[4].includes('444.00'));
+
+  // 4. Foreground owners:changed during passive scope=all is NOT suppressed (issues foreground scope=pending)
+  const passiveAll = deferred();
+  const fgPend = deferred();
+  const reqs = [];
+  createFetchTracker(makeDefaultHandler(async (u, init) => {
+    if (u.includes('/stats/dashboard-summary.php')) {
+      reqs.push({ url: u, passive: init?.headers?.['X-Background-Poll'] === '1' });
+      if (reqs.length === 1) return passiveAll.promise;
+      return fgPend.promise;
+    }
+    return jsonResp({ success: true, data: [] });
+  }));
+  const pPassiveAll = dispatchWinEvent('treasury:changed', { passive: true });
+  const pFgOw = dispatchWinEvent('owners:changed');
+  assert.equal(reqs.length, 2, 'Foreground owners:changed must NOT reuse passive in-flight scope=all request');
+  assert.equal(reqs[1].passive, false);
+  assert.equal(new URL(reqs[1].url, 'http://localhost').searchParams.get('scope'), 'pending');
+  fgPend.resolve(jsonResp({ success: true, data: { pending_amounts_cents: 55500 }, meta: { scope: 'pending', unit: 'cents' } }));
+  await pFgOw;
+  passiveAll.resolve(jsonResp(defaultSummary({ pending_amounts_cents: 9900 })));
+  await pPassiveAll;
+  assert.ok(getCardValues(elementsById.get('dashboardStatsGrid').innerHTML)[4].includes('555.00'), 'Stale passive scope=all must NOT overwrite foreground pending');
+});
+
+test('15. Test A (BUG-1): passive owners:changed during scope=all is NOT lost when date-filter scope=period replaces it', async () => {
+  // Sub-case 1: scope=all resolves BEFORE scope=period
+  {
+    const initDef = deferred();
+    createFetchTracker(async (u) => {
+      if (u.includes('/auth/login.php')) return jsonResp({ success: true, data: { username: 'bug1-user-a' } });
+      if (u.includes('/stats/dashboard-summary.php')) return initDef.promise;
+      return jsonResp({ success: true, data: [] });
+    });
+
+    await AuthModule.login('bug1-user-a', 'pw');
+    const pInit = initDashboardPage();
+    initDef.resolve(jsonResp(defaultSummary({ office_collections_cents: 10000, pending_amounts_cents: 10000 })));
+    await pInit;
+
+    // Now start actual BUG-1 reproduction sequence with clean tracking
+    const allDef = deferred();
+    const periodDef = deferred();
+    const trailingDef = deferred();
+    const afterDef = deferred();
+    const calls = [];
+    const tracker = createFetchTracker(async (u, init) => {
+      if (u.includes('/stats/dashboard-summary.php')) {
+        const parsed = new URL(u, 'http://localhost');
+        calls.push({
+          scope: parsed.searchParams.get('scope') || 'all',
+          passive: init?.headers?.['X-Background-Poll'] === '1',
+          from: parsed.searchParams.get('from_date'),
+        });
+        if (calls.length === 1) return allDef.promise;
+        if (calls.length === 2) return periodDef.promise;
+        if (calls.length === 3) return trailingDef.promise;
+        return afterDef.promise;
+      }
+      return jsonResp({ success: true, data: [] });
+    });
+
+    // 1. Foreground scope=all starts and remains unresolved
+    const pFgAll = dispatchWinEvent('treasury:changed');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], { scope: 'all', passive: false, from: null });
+
+    // 2. Passive owners:changed arrives and records trailing pending intent
+    const pPassOw = dispatchWinEvent('owners:changed', { passive: true });
+    assert.equal(calls.length, 1, 'Passive owners:changed must reuse active foreground scope=all');
+
+    // 3. User clicks date filter -> foreground scope=period replaces _inFlightPeriodReq
+    const pFilter = dispatchDocClick('btnRangeMonth');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].scope, 'period');
+    assert.equal(calls[1].passive, false);
+
+    // 4. Resolve scope=all FIRST (stale period, old pending)
+    allDef.resolve(jsonResp(defaultSummary({ office_collections_cents: 11100, pending_amounts_cents: 22200 })));
+    await Promise.all([pFgAll, pPassOw]);
+    await new Promise((r) => setImmediate(r));
+
+    // Must have fired ONE trailing passive scope=pending immediately when scope=all settled
+    assert.equal(calls.length, 3, 'BUG-1: trailing passive scope=pending must NOT be lost when scope=period replaces scope=all');
+    assert.deepEqual(calls[2], { scope: 'pending', passive: true, from: null });
+
+    // 5. Resolve scope=period with new period figures
+    periodDef.resolve(jsonResp(defaultSummary({ office_collections_cents: 88800, total_card_payouts_cents: 10000, expenses_and_salaries_cents: 5000 })));
+    await pFilter;
+    await new Promise((r) => setImmediate(r));
+
+    // 6. Resolve trailing passive scope=pending with latest pending amount
+    trailingDef.resolve(jsonResp({ success: true, data: { pending_amounts_cents: 44400 }, meta: { scope: 'pending', unit: 'cents' } }));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(calls.length, 3, 'Must NOT issue duplicate trailing requests');
+    const vals = getCardValues(elementsById.get('dashboardStatsGrid').innerHTML);
+    assert.equal(vals[2], '888.00 <span>ج.م</span>', 'Latest period data must remain intact (stale scope=all must NOT overwrite)');
+    assert.equal(vals[4], '444.00 <span>ج.م</span>', 'Card 5 must reflect trailing passive scope=pending');
+    assert.equal(tracker.ownerCalls().length, 0);
+
+    // 7. Subsequent unrelated date-filter click must NOT trigger a phantom pending refresh from a stuck flag
+    const pDay = dispatchDocClick('btnRangeDay');
+    afterDef.resolve(jsonResp(defaultSummary({ office_collections_cents: 55500, total_card_payouts_cents: 0, expenses_and_salaries_cents: 0 })));
+    await pDay;
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls.length, 4, 'Unrelated scope=period must NOT emit phantom trailing refresh');
+    assert.equal(calls[3].scope, 'period');
+  }
+
+  // Sub-case 2: reverse resolution order — scope=period resolves BEFORE scope=all
+  {
+    const initDef = deferred();
+    createFetchTracker(async (u) => {
+      if (u.includes('/auth/login.php')) return jsonResp({ success: true, data: { username: 'bug1-user-b' } });
+      if (u.includes('/stats/dashboard-summary.php')) return initDef.promise;
+      return jsonResp({ success: true, data: [] });
+    });
+    await AuthModule.login('bug1-user-b', 'pw');
+    const pInit = initDashboardPage();
+    initDef.resolve(jsonResp(defaultSummary({ office_collections_cents: 10000, pending_amounts_cents: 10000 })));
+    await pInit;
+
+    const allDef = deferred();
+    const periodDef = deferred();
+    const trailingDef = deferred();
+    const calls = [];
+    createFetchTracker(async (u, init) => {
+      if (u.includes('/stats/dashboard-summary.php')) {
+        const parsed = new URL(u, 'http://localhost');
+        calls.push({
+          scope: parsed.searchParams.get('scope') || 'all',
+          passive: init?.headers?.['X-Background-Poll'] === '1',
+        });
+        if (calls.length === 1) return allDef.promise;
+        if (calls.length === 2) return periodDef.promise;
+        return trailingDef.promise;
+      }
+      return jsonResp({ success: true, data: [] });
+    });
+
+    const pFgAll = dispatchWinEvent('treasury:changed');
+    const pPassOw = dispatchWinEvent('owners:changed', { passive: true });
+    const pFilter = dispatchDocClick('btnRangeWeek');
+    assert.equal(calls.length, 2);
+
+    // Resolve scope=period FIRST — must NOT clear scope=all's trailing pending intent
+    periodDef.resolve(jsonResp(defaultSummary({ office_collections_cents: 91000, total_card_payouts_cents: 0, expenses_and_salaries_cents: 0 })));
+    await pFilter;
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls.length, 2, 'scope=period settling early must NOT fire trailing pending prematurely');
+
+    // Now resolve scope=all — must fire trailing passive scope=pending exactly once
+    allDef.resolve(jsonResp(defaultSummary({ office_collections_cents: 12000, pending_amounts_cents: 23000 })));
+    await Promise.all([pFgAll, pPassOw]);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls.length, 3, 'BUG-1 reverse order: trailing passive scope=pending must fire once after scope=all settles');
+    assert.deepEqual(calls[2], { scope: 'pending', passive: true });
+
+    trailingDef.resolve(jsonResp({ success: true, data: { pending_amounts_cents: 67800 }, meta: { scope: 'pending', unit: 'cents' } }));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(calls.length, 3);
+    const vals = getCardValues(elementsById.get('dashboardStatsGrid').innerHTML);
+    assert.equal(vals[2], '910.00 <span>ج.م</span>', 'Latest period value from scope=period must remain intact');
+    assert.equal(vals[4], '678.00 <span>ج.م</span>', 'Card 5 must reflect trailing passive scope=pending');
+  }
+});
+
+test('16. Test B (BUG-2): older scope=pending settling does NOT clobber newer scope=all trailing pending intent', async () => {
+  const initDef = deferred();
+  createFetchTracker(async (u) => {
+    if (u.includes('/auth/login.php')) return jsonResp({ success: true, data: { username: 'bug2-user' } });
+    if (u.includes('/stats/dashboard-summary.php')) return initDef.promise;
+    return jsonResp({ success: true, data: [] });
+  });
+  await AuthModule.login('bug2-user', 'pw');
+  const pInit = initDashboardPage();
+  initDef.resolve(jsonResp(defaultSummary({ office_collections_cents: 10000, pending_amounts_cents: 10000 })));
+  await pInit;
+
+  const oldPendDef = deferred();
+  const newAllDef = deferred();
+  const trailingPendDef = deferred();
+  const calls = [];
+  const tracker = createFetchTracker(async (u, init) => {
+    if (u.includes('/stats/dashboard-summary.php')) {
+      const parsed = new URL(u, 'http://localhost');
+      calls.push({
+        scope: parsed.searchParams.get('scope') || 'all',
+        passive: init?.headers?.['X-Background-Poll'] === '1',
+      });
+      if (calls.length === 1) return oldPendDef.promise;
+      if (calls.length === 2) return newAllDef.promise;
+      return trailingPendDef.promise;
+    }
+    return jsonResp({ success: true, data: [] });
+  });
+
+  // 1. Start foreground scope=pending (req1)
+  const pOldFgPend = dispatchWinEvent('owners:changed');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { scope: 'pending', passive: false });
+
+  // 2. Passive owners:changed arrives (attaches trailing intent to req1)
+  const pPassOw1 = dispatchWinEvent('owners:changed', { passive: true });
+  assert.equal(calls.length, 1, 'Passive owners:changed must deduplicate against active foreground scope=pending');
+
+  // 3. Foreground treasury:changed starts scope=all (req2, bumps _pendingSeq)
+  const pNewFgAll = dispatchWinEvent('treasury:changed');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], { scope: 'all', passive: false });
+
+  // 4. Second passive owners:changed arrives (attaches trailing intent to req2)
+  const pPassOw2 = dispatchWinEvent('owners:changed', { passive: true });
+  assert.equal(calls.length, 2, 'Second passive owners:changed must reuse active foreground scope=all');
+
+  // 5. Resolve older scope=pending (req1) BEFORE newer scope=all (req2)
+  oldPendDef.resolve(jsonResp({ success: true, data: { pending_amounts_cents: 99900 }, meta: { scope: 'pending', unit: 'cents' } }));
+  await Promise.all([pOldFgPend, pPassOw1]);
+  await new Promise((r) => setImmediate(r));
+
+  // req1 is superseded: must NOT fire a trailing refresh and must NOT clobber req2's trailing intent
+  assert.equal(calls.length, 2, 'Superseded older scope=pending must NOT emit premature trailing refresh');
+
+  // 6. Resolve newer scope=all (req2)
+  newAllDef.resolve(jsonResp(defaultSummary({ office_collections_cents: 66600, total_card_payouts_cents: 0, expenses_and_salaries_cents: 0, pending_amounts_cents: 22200 })));
+  await Promise.all([pNewFgAll, pPassOw2]);
+  await new Promise((r) => setImmediate(r));
+
+  // req2's trailing passive scope=pending MUST execute exactly once
+  assert.equal(calls.length, 3, 'BUG-2: older scope=pending MUST NOT clobber newer scope=all trailing intent');
+  assert.deepEqual(calls[2], { scope: 'pending', passive: true });
+
+  trailingPendDef.resolve(jsonResp({ success: true, data: { pending_amounts_cents: 77700 }, meta: { scope: 'pending', unit: 'cents' } }));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(calls.length, 3, 'Trailing passive refresh must run exactly once without looping');
+  assert.equal(tracker.ownerCalls().length, 0);
+  const vals = getCardValues(elementsById.get('dashboardStatsGrid').innerHTML);
+  assert.equal(vals[2], '666.00 <span>ج.م</span>', 'Card 3 must show foreground scope=all period data');
+  assert.equal(vals[4], '777.00 <span>ج.م</span>', 'Card 5 must reflect trailing passive scope=pending (not stale 999.00 or 222.00)');
 });

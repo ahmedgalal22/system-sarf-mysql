@@ -315,4 +315,51 @@ test('Static contract: no backend net_profit_cents, effect-based payouts, auth/e
   assert.match(apiSource, /\$authUser\['username'\]/);
   assert.match(apiSource, /catch \(Throwable \$e\)/);
   assert.doesNotMatch(apiSource, /\$_(GET|POST|REQUEST)\s*\[\s*['"]username['"]\s*\]/);
+
+  // Phase 4A optional scope parameter contracts (all | period | pending)
+  assert.match(apiSource, /!is_string\(\$_GET\['scope'\]\)/);
+  assert.match(apiSource, /in_array\(\$scope,\s*\['all',\s*'period',\s*'pending'\],\s*true\)/);
+  assert.match(apiSource, /\$scope === 'pending'/);
+  assert.match(apiSource, /\$scope === 'period'/);
+  assert.match(apiSource, /'scope'\s*=>\s*\$scope/);
+  // scope=period must NOT call getPendingAmountsCents()
+  const periodBranch = apiSource.match(/elseif \(\$scope === 'period'\) \{[\s\S]*?\}/)?.[0] ?? '';
+  assert.ok(periodBranch.length > 0);
+  assert.doesNotMatch(periodBranch, /getPendingAmountsCents|getSummary/);
+  // scope=pending must NOT call treasury aggregate methods
+  const pendingBranch = apiSource.match(/if \(\$scope === 'pending'\) \{[\s\S]*?\}/)?.[0] ?? '';
+  assert.ok(pendingBranch.length > 0);
+  assert.match(pendingBranch, /getPendingAmountsCents/);
+  assert.doesNotMatch(pendingBranch, /getCardPayoutsCents|getOfficeCollectionsCents|getExpensesAndSalariesCents|getSummary/);
+});
+
+test('Whitespace & special-character owner name parity edges (documents SQLite/MySQL TRIM vs JS .trim())', () => {
+  const owners = [
+    { id: 10, username: 'u1', name: '   ' },                 // ASCII spaces only
+    { id: 11, username: 'u1', name: '\t\t' },                // Tab only
+    { id: 12, username: 'u1', name: '\n\r' },                // Newline/CR only
+    { id: 13, username: 'u1', name: '\u00A0\u00A0' },        // NBSP only
+    { id: 14, username: 'u1', name: 'أحمد - 123 (مقاول)' }, // Arabic + dash + digits + punctuation
+  ];
+  const ledger = owners.map((o) => ({
+    username: 'u1',
+    client_id: String(o.id),
+    client_type: 'owner',
+    type: 'withdraw',
+    amount: 1000,
+  }));
+
+  const res = runSqliteHarness({
+    treasury: [],
+    owners,
+    ledger,
+    cases: [{ name: 'ws', username: 'u1' }],
+  });
+
+  // SQLite TRIM() (like MySQL TRIM()) strips ASCII space (0x20) only:
+  // id 10 excluded, id 14 included; ids 11, 12, 13 (\t, \n\r, NBSP) are included by SQL TRIM()
+  // whereas JS String.prototype.trim() excludes ids 10, 11, 12, 13.
+  // Production DB check confirmed zero rows with non-0x20 whitespace-only names.
+  assert.equal(referencePendingAmounts('u1', owners, ledger), 1000);
+  assert.equal(res.ws.pending_amounts_cents, 4000);
 });

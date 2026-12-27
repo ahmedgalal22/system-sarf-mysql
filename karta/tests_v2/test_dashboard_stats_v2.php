@@ -247,6 +247,21 @@ dsAssert($toOnly['expenses_and_salaries_cents'] === 53000, 'to_date-only include
 $all = $repo->getSummary('u1', null, null);
 dsAssert($all['total_card_payouts_cents'] === 115000, 'Unbounded card payouts includes all non-reversed active rows');
 
+// Phase 4A: scope=period / scope=pending individual method checks
+$pdo->queries = [];
+$periodOnly = [
+    'total_card_payouts_cents'    => $repo->getCardPayoutsCents('u1', '2026-12-01', '2026-12-31'),
+    'office_collections_cents'    => $repo->getOfficeCollectionsCents('u1', '2026-12-01', '2026-12-31'),
+    'expenses_and_salaries_cents' => $repo->getExpensesAndSalariesCents('u1', '2026-12-01', '2026-12-31'),
+];
+dsAssert(count($pdo->queries) === 3, 'scope=period must run exactly 3 treasury SQL queries (no pending query)');
+dsAssert($periodOnly['office_collections_cents'] === 200000, 'period-only office collections match');
+
+$pdo->queries = [];
+$pendingOnly = $repo->getPendingAmountsCents('u1');
+dsAssert(count($pdo->queries) === 1, 'scope=pending must run exactly 1 pending SQL query (no treasury queries)');
+dsAssert($pendingOnly === 5000, 'pending-only matches getSummary pending_amounts_cents');
+
 // Date validation
 $d = DashboardStatsRepository::parseDateBounds(['from_date' => '2026-12-01', 'to_date' => '2026-12-31']);
 dsAssert($d === ['from_date' => '2026-12-01', 'to_date' => '2026-12-31'], 'Valid range parsed');

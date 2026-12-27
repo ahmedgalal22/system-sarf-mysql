@@ -48,10 +48,7 @@ let _activeUsername = null;
 
 // Independent request tokens & state for each dashboard section
 let _periodStatsSeq = 0;
-let _inFlightPeriodKey = null;
-let _inFlightPeriodPassive = false;
-let _inFlightPeriodPromise = null;
-let _pendingTrailingPeriodRefresh = false;
+let _inFlightPeriodReq = null; // { key, passive, includePending, seq, pendingSeq, promise, trailingPeriod, trailingPeriodIncludePending, trailingPending }
 const _periodStatsState = {
   status: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
   data: null,     // { cardPayoutsCents, officeCollectionsCents, expensesAndSalariesCents, netProfitCents }
@@ -60,9 +57,10 @@ const _periodStatsState = {
 };
 
 let _pendingSeq = 0;
+let _inFlightPendingReq = null; // { passive, seq, promise, trailingPending }
 const _pendingState = {
-  status: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
-  value: null,    // decimal number when ready
+  status: 'idle',   // 'idle' | 'loading' | 'ready' | 'error'
+  valueCents: null, // safe integer cents when ready
   errorMessage: '',
 };
 
@@ -171,11 +169,17 @@ function _buildPeriodKey(from, to) {
   return from && to ? `${from}|${to}` : 'ALL';
 }
 
-function _buildPeriodQueryString(from, to) {
+function _buildPeriodQueryString(from, to, scope = 'all') {
+  const params = new URLSearchParams();
   if (from && to) {
-    return `?${new URLSearchParams({ from_date: from, to_date: to }).toString()}`;
+    params.set('from_date', from);
+    params.set('to_date', to);
   }
-  return '';
+  if (scope && scope !== 'all') {
+    params.set('scope', scope);
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : '';
 }
 
 function _parseFiniteIntegerCents(data, field) {
@@ -183,6 +187,26 @@ function _parseFiniteIntegerCents(data, field) {
   const v = data[field];
   if (typeof v !== 'number' || !Number.isSafeInteger(v)) return null;
   return v;
+}
+
+function _parsePendingAmountsResponse(res) {
+  if (!res || res.success !== true) {
+    return {
+      ok: false,
+      message: (res && typeof res.message === 'string' && res.message.trim())
+        ? res.message.trim()
+        : 'تعذر تحميل المبالغ المعلقة',
+    };
+  }
+  const data = res.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, message: 'استجابة المبالغ المعلقة غير صالحة' };
+  }
+  const valueCents = _parseFiniteIntegerCents(data, 'pending_amounts_cents');
+  if (valueCents === null || valueCents < 0) {
+    return { ok: false, message: 'بيانات المبالغ المعلقة ناقصة أو غير صالحة' };
+  }
+  return { ok: true, valueCents };
 }
 
 function _parsePeriodStatsResponse(res) {
@@ -231,18 +255,16 @@ function _resetSectionStates() {
   STATE.capitalCollapsed = true;
 
   _periodStatsSeq += 1;
-  _inFlightPeriodKey = null;
-  _inFlightPeriodPassive = false;
-  _inFlightPeriodPromise = null;
-  _pendingTrailingPeriodRefresh = false;
+  _inFlightPeriodReq = null;
   _periodStatsState.status = 'idle';
   _periodStatsState.data = null;
   _periodStatsState.errorMessage = '';
   _periodStatsState.loadedKey = null;
 
   _pendingSeq += 1;
+  _inFlightPendingReq = null;
   _pendingState.status = 'idle';
-  _pendingState.value = null;
+  _pendingState.valueCents = null;
   _pendingState.errorMessage = '';
 
   _capitalSeq += 1;
@@ -1334,119 +1356,205 @@ function _renderShell() {
 }
 
 /**
- * Refresh ONLY the 3 period-dependent summary cards and frontend Net Profit
+ * Refresh the 3 period-dependent summary cards and frontend Net Profit
  * from GET /api/stats/dashboard-summary.php.
- * Never reloads Pending Amounts or Capital Treasury.
+ *
+ * When `options.includePending === true` (initial load, `receipts:changed`,
+ * `treasury:changed`), uses `scope=all` (default) to also refresh Card 5
+ * (Pending Amounts) from `pending_amounts_cents` in the SAME single request.
+ * When `options.includePending` is false/omitted (date filter changes), uses
+ * `scope=period` so Pending Amounts is neither recalculated nor overwritten.
+ * Never reloads Capital Treasury.
  */
 async function _refreshPeriodCards(options = {}) {
   const from = STATE.from && STATE.to ? STATE.from : '';
   const to = STATE.from && STATE.to ? STATE.to : '';
   const key = _buildPeriodKey(from, to);
   const isPassive = options.passive === true;
+  const includePending = options.includePending === true;
+  const scope = includePending ? 'all' : 'period';
 
   // Deduplicate concurrent same-key requests, except never let a non-passive
-  // refresh (user action or real mutation) reuse an older passive poll.
+  // refresh (user action or real mutation) reuse an older passive poll, and
+  // never let an `includePending` request reuse a `period`-only request.
+  const activePeriodReq = _inFlightPeriodReq;
   if (
     !options.force &&
-    _inFlightPeriodPromise &&
-    _inFlightPeriodKey === key &&
-    (isPassive || !_inFlightPeriodPassive)
+    activePeriodReq &&
+    activePeriodReq.key === key &&
+    (
+      (isPassive && (!activePeriodReq.passive || !includePending || activePeriodReq.includePending)) ||
+      (!isPassive && !activePeriodReq.passive && (!includePending || activePeriodReq.includePending))
+    )
   ) {
     // If a passive sync poll arrives while a non-passive same-key request is in
-    // flight, schedule ONE trailing passive refresh after it settles so a
-    // concurrent server commit cannot be missed after syncService advances versions.
-    if (isPassive && !_inFlightPeriodPassive) {
-      _pendingTrailingPeriodRefresh = true;
+    // flight, attach ONE trailing passive refresh to that specific request so a
+    // concurrent server commit cannot be missed or clobbered by another request.
+    if (isPassive && !activePeriodReq.passive) {
+      activePeriodReq.trailingPeriod = true;
+      if (includePending) {
+        activePeriodReq.trailingPeriodIncludePending = true;
+      }
     }
-    return _inFlightPeriodPromise;
+    return activePeriodReq.promise;
   }
 
   const seq = ++_periodStatsSeq;
-  const qs = _buildPeriodQueryString(from, to);
+  const pendingSeq = includePending ? ++_pendingSeq : null;
+  const qs = _buildPeriodQueryString(from, to, scope);
+  const req = {
+    key,
+    passive: isPassive,
+    includePending,
+    seq,
+    pendingSeq,
+    promise: null,
+    trailingPeriod: false,
+    trailingPeriodIncludePending: false,
+    trailingPending: false,
+  };
 
   if (!isPassive && _periodStatsState.loadedKey !== key) {
     _periodStatsState.status = 'loading';
     _periodStatsState.data = null;
     _periodStatsState.errorMessage = '';
-    if (!_isDashboardHidden()) {
-      _renderSummaryCards();
-    }
+  }
+  if (includePending && !isPassive && _pendingState.status !== 'ready') {
+    _pendingState.status = 'loading';
+    _pendingState.errorMessage = '';
+  }
+  if (!isPassive && !_isDashboardHidden() && (_periodStatsState.status === 'loading' || (includePending && _pendingState.status === 'loading'))) {
+    _renderSummaryCards();
   }
 
   const requestPromise = (async () => {
-    let parsed;
+    let parsedPeriod;
+    let parsedPending = null;
     try {
       const res = await ApiClient.get(`/stats/dashboard-summary.php${qs}`, options);
-      parsed = _parsePeriodStatsResponse(res);
+      parsedPeriod = _parsePeriodStatsResponse(res);
+      if (includePending) {
+        parsedPending = _parsePendingAmountsResponse(res);
+      }
     } catch (err) {
-      parsed = {
-        ok: false,
-        message: err?.message || 'تعذر تحميل إحصائيات لوحة التحكم',
-      };
+      const errMsg = err?.message || 'تعذر تحميل إحصائيات لوحة التحكم';
+      parsedPeriod = { ok: false, message: errMsg };
+      if (includePending) {
+        parsedPending = { ok: false, message: err?.message || 'تعذر تحميل المبالغ المعلقة' };
+      }
     }
 
-    // Ignore stale responses superseded by a newer filter change or refresh.
-    if (seq !== _periodStatsSeq) return;
-
-    if (parsed.ok) {
-      _periodStatsState.status = 'ready';
-      _periodStatsState.data = parsed.data;
-      _periodStatsState.errorMessage = '';
-      _periodStatsState.loadedKey = key;
-    } else {
-      _periodStatsState.status = 'error';
-      _periodStatsState.data = null;
-      _periodStatsState.errorMessage = parsed.message;
-      _periodStatsState.loadedKey = null;
+    // Apply Period Cards update if not superseded by a newer filter change / refresh / user switch.
+    if (seq === _periodStatsSeq) {
+      if (parsedPeriod.ok) {
+        _periodStatsState.status = 'ready';
+        _periodStatsState.data = parsedPeriod.data;
+        _periodStatsState.errorMessage = '';
+        _periodStatsState.loadedKey = key;
+      } else {
+        _periodStatsState.status = 'error';
+        _periodStatsState.data = null;
+        _periodStatsState.errorMessage = parsedPeriod.message;
+        _periodStatsState.loadedKey = null;
+      }
     }
 
-    if (!_isDashboardHidden()) {
+    // Apply Pending Amounts update independently if this request carried scope=all.
+    if (includePending && pendingSeq === _pendingSeq && parsedPending) {
+      if (parsedPending.ok) {
+        _pendingState.status = 'ready';
+        _pendingState.valueCents = parsedPending.valueCents;
+        _pendingState.errorMessage = '';
+      } else {
+        _pendingState.status = 'error';
+        _pendingState.valueCents = null;
+        _pendingState.errorMessage = parsedPending.message;
+      }
+    }
+
+    if ((seq === _periodStatsSeq || (includePending && pendingSeq === _pendingSeq)) && !_isDashboardHidden()) {
       _renderSummaryCards();
     }
   })();
 
   const wrapped = requestPromise.finally(() => {
-    if (_inFlightPeriodPromise === wrapped) {
-      const shouldFollowUp = _pendingTrailingPeriodRefresh && seq === _periodStatsSeq && !_isDashboardHidden();
-      const followUpKey = _inFlightPeriodKey;
-      _inFlightPeriodPromise = null;
-      _inFlightPeriodKey = null;
-      _inFlightPeriodPassive = false;
-      _pendingTrailingPeriodRefresh = false;
+    const isCurrentPeriodReq = _inFlightPeriodReq === req;
+    const currentKey = _buildPeriodKey(STATE.from && STATE.to ? STATE.from : '', STATE.from && STATE.to ? STATE.to : '');
+    const hidden = _isDashboardHidden();
+    const shouldFollowUpPeriod = isCurrentPeriodReq
+      && req.trailingPeriod
+      && req.seq === _periodStatsSeq
+      && !hidden
+      && currentKey === req.key;
+    const wantsTrailingPending = req.trailingPending
+      || (req.trailingPeriod && req.trailingPeriodIncludePending);
+    const followUpIncludePending = req.trailingPeriodIncludePending
+      || (wantsTrailingPending && req.includePending);
+    const shouldFollowUpPendingOnly = !shouldFollowUpPeriod
+      && wantsTrailingPending
+      && req.includePending
+      && req.pendingSeq === _pendingSeq
+      && !hidden;
 
-      if (shouldFollowUp && _buildPeriodKey(STATE.from && STATE.to ? STATE.from : '', STATE.from && STATE.to ? STATE.to : '') === followUpKey) {
-        void _refreshPeriodCards({ passive: true });
-      }
+    if (isCurrentPeriodReq) {
+      _inFlightPeriodReq = null;
+    }
+
+    if (shouldFollowUpPeriod) {
+      void _refreshPeriodCards({ passive: true, includePending: followUpIncludePending });
+    } else if (shouldFollowUpPendingOnly) {
+      void _refreshPendingCard({ passive: true });
     }
   });
-  _inFlightPeriodKey = key;
-  _inFlightPeriodPassive = isPassive;
-  _inFlightPeriodPromise = wrapped;
+  req.promise = wrapped;
+  _inFlightPeriodReq = req;
 
   return wrapped;
 }
 
 /**
- * Refresh ONLY Card 5 (Pending Amounts) independently of date filters.
- * Preserves existing calculatePendingCustomerBalances() semantics and isolates errors.
+ * Refresh ONLY Card 5 (Pending Amounts) from GET /api/stats/dashboard-summary.php?scope=pending.
+ * Coordinates with any in-flight `scope=all` request to prevent duplicate bursts
+ * (e.g. when `treasury:changed` and `owners:changed` fire back-to-back).
+ * Never reloads Cards 1–4 or Capital Treasury.
  */
 async function _refreshPendingCard(options = {}) {
-  const seq = ++_pendingSeq;
   const isPassive = options.passive === true;
 
-  let username;
-  try {
-    username = _currentUsername();
-  } catch (err) {
-    if (seq !== _pendingSeq) return;
-    _pendingState.status = 'error';
-    _pendingState.value = null;
-    _pendingState.errorMessage = err?.message || 'تعذر التحقق من الجلسة';
-    if (!_isDashboardHidden()) {
-      _renderSummaryCards();
+  // Reuse an in-flight `scope=all` request covering pending amounts when priority permits.
+  const activePeriodReq = _inFlightPeriodReq;
+  if (
+    !options.force &&
+    activePeriodReq &&
+    activePeriodReq.includePending &&
+    (isPassive || !activePeriodReq.passive)
+  ) {
+    if (isPassive && !activePeriodReq.passive) {
+      activePeriodReq.trailingPending = true;
     }
-    return;
+    return activePeriodReq.promise;
   }
+
+  // Deduplicate concurrent `scope=pending` requests with the same priority rule.
+  const activePendingReq = _inFlightPendingReq;
+  if (
+    !options.force &&
+    activePendingReq &&
+    (isPassive || !activePendingReq.passive)
+  ) {
+    if (isPassive && !activePendingReq.passive) {
+      activePendingReq.trailingPending = true;
+    }
+    return activePendingReq.promise;
+  }
+
+  const seq = ++_pendingSeq;
+  const req = {
+    passive: isPassive,
+    seq,
+    promise: null,
+    trailingPending: false,
+  };
 
   if (!isPassive && _pendingState.status !== 'ready') {
     _pendingState.status = 'loading';
@@ -1456,25 +1564,63 @@ async function _refreshPendingCard(options = {}) {
     }
   }
 
-  try {
-    const value = await calculatePendingCustomerBalances(username, options);
-    if (seq !== _pendingSeq) return;
-    if (typeof value !== 'number' || !Number.isFinite(value)) {
-      throw new Error('قيمة المبالغ المعلقة غير صالحة');
+  const requestPromise = (async () => {
+    try {
+      _currentUsername();
+    } catch (err) {
+      if (seq !== _pendingSeq) return;
+      _pendingState.status = 'error';
+      _pendingState.valueCents = null;
+      _pendingState.errorMessage = err?.message || 'تعذر التحقق من الجلسة';
+      if (!_isDashboardHidden()) {
+        _renderSummaryCards();
+      }
+      return;
     }
-    _pendingState.status = 'ready';
-    _pendingState.value = value;
-    _pendingState.errorMessage = '';
-  } catch (err) {
-    if (seq !== _pendingSeq) return;
-    _pendingState.status = 'error';
-    _pendingState.value = null;
-    _pendingState.errorMessage = err?.message || 'تعذر تحميل المبالغ المعلقة';
-  }
 
-  if (!_isDashboardHidden()) {
-    _renderSummaryCards();
-  }
+    let parsed;
+    try {
+      const res = await ApiClient.get('/stats/dashboard-summary.php?scope=pending', options);
+      parsed = _parsePendingAmountsResponse(res);
+    } catch (err) {
+      parsed = {
+        ok: false,
+        message: err?.message || 'تعذر تحميل المبالغ المعلقة',
+      };
+    }
+
+    if (seq !== _pendingSeq) return;
+
+    if (parsed.ok) {
+      _pendingState.status = 'ready';
+      _pendingState.valueCents = parsed.valueCents;
+      _pendingState.errorMessage = '';
+    } else {
+      _pendingState.status = 'error';
+      _pendingState.valueCents = null;
+      _pendingState.errorMessage = parsed.message;
+    }
+
+    if (!_isDashboardHidden()) {
+      _renderSummaryCards();
+    }
+  })();
+
+  const wrapped = requestPromise.finally(() => {
+    const isCurrentPendingReq = _inFlightPendingReq === req;
+    const shouldFollowUp = req.trailingPending && req.seq === _pendingSeq && !_isDashboardHidden();
+    if (isCurrentPendingReq) {
+      _inFlightPendingReq = null;
+    }
+
+    if (shouldFollowUp) {
+      void _refreshPendingCard({ passive: true });
+    }
+  });
+  req.promise = wrapped;
+  _inFlightPendingReq = req;
+
+  return wrapped;
 }
 
 /**
@@ -1619,9 +1765,11 @@ function _renderSummaryCards() {
     ? (pData.netProfitCents >= 0 ? 'dashboard-stat-emerald' : 'dashboard-stat-rose')
     : (pError ? 'dashboard-stat-rose' : 'dashboard-stat-emerald');
 
-  const pendReady = _pendingState.status === 'ready' && _pendingState.value !== null;
+  const pendReady = _pendingState.status === 'ready'
+    && _pendingState.valueCents !== null
+    && Number.isSafeInteger(_pendingState.valueCents);
   const pendError = _pendingState.status === 'error';
-  const card5Value = pendReady ? amountHtml(Money.fmt(_pendingState.value)) : (pendError ? '—' : '...');
+  const card5Value = pendReady ? amountHtml(Money.fmtCents(_pendingState.valueCents)) : (pendError ? '—' : '...');
   const card5Desc = pendReady
     ? 'إجمالي الأرصدة السالبة المستحقة على العملاء'
     : (pendError ? (_pendingState.errorMessage || 'تعذر تحميل المبالغ المعلقة') : 'جاري تحميل البيانات...');
@@ -2371,10 +2519,7 @@ function _attachListeners() {
   const refreshFinancialIfVisible = async (event = null) => {
     if (!_isDashboardHidden()) {
       const options = _syncOptions(event);
-      await Promise.all([
-        _refreshPeriodCards(options),
-        _refreshPendingCard(options),
-      ]);
+      await _refreshPeriodCards({ ...options, includePending: true });
     }
   };
 
@@ -2404,8 +2549,7 @@ export async function initDashboardPage() {
   _renderSummaryCards();
 
   const tasks = [
-    _refreshPeriodCards(),
-    _refreshPendingCard(),
+    _refreshPeriodCards({ includePending: true }),
   ];
 
   // Lazy-load Capital Treasury: never request the transaction list while collapsed.
