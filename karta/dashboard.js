@@ -12,10 +12,8 @@ import {
   getStableRowId,
 } from './constants/payoutStatus.js';
 import { AuthModule } from './auth.js';
-import { FinancialService } from './financial.js';
 import { printHTML, buildPrintDocument } from './printEngine.js';
 import { ApiClient } from './services/apiClient.js';
-import { ClientRepository } from './services/clientRepository.js';
 import { DashboardRepository } from './services/dashboardRepository.js';
 import { DateUtils } from './dateUtils.js';
 import { dbBool } from './dbTypes.js';
@@ -1682,49 +1680,6 @@ export function calculateDashboardNetProfit(activeReceipts, activeTreasury) {
     totalExpensesAndSalaries: Money.toDecimal(totalExpenseCents),
     netProfit: Money.toDecimal(netProfitCents),
   };
-}
-
-/**
- * Calculate "المبالغ المعلقة":
- *   SUM(ABS(balance)) for all active customers (vehicle owners) where final current balance < 0.
- *   Independent of the dashboard's selected date filter.
- */
-export async function calculatePendingCustomerBalances(_username, options = {}) {
-  const allOwners = await ClientRepository.getAllOwners(options);
-  const seenCustomerIds = new Set();
-  const uniqueCustomers = [];
-
-  for (const owner of (allOwners || [])) {
-    if (!owner || (owner.deleted_at !== null && owner.deleted_at !== undefined)) continue;
-    if (owner.client_type === 'office') continue;
-    if (!String(owner.name || '').trim()) continue;
-    const ownerId = String(owner.id ?? '').trim();
-    if (!ownerId || seenCustomerIds.has(ownerId)) continue;
-    seenCustomerIds.add(ownerId);
-    uniqueCustomers.push({ id: ownerId, rawBalance: owner.balance });
-  }
-
-  const balances = await Promise.all(
-    uniqueCustomers.map(async (cust) => {
-      const snap = await FinancialService.getClientBalance(cust.id, 'owner', null, options);
-      const finalBalance = (snap && (snap.entry_count > 0 || snap.balance !== 0))
-        ? Number(snap.balance) || 0
-        : (cust.rawBalance !== undefined && cust.rawBalance !== null
-            ? Number(cust.rawBalance) || 0
-            : Number(snap?.balance) || 0);
-      return finalBalance;
-    })
-  );
-
-  let totalPendingCents = 0;
-  for (const balance of balances) {
-    const balanceCents = Money.toCents(balance);
-    if (balanceCents < 0) {
-      totalPendingCents += Math.abs(balanceCents);
-    }
-  }
-
-  return Money.toDecimal(totalPendingCents);
 }
 
 function _renderSummaryCards() {
