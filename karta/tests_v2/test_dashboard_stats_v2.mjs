@@ -127,7 +127,7 @@ print(json.dumps(results))
   return JSON.parse(out);
 }
 
-// Mirror of financial.js:getClientBalance() + dashboard.js:calculatePendingCustomerBalances()
+// Mirror of financial.js:getClientBalance() negative-balance pending amounts semantics
 function referencePendingAmounts(username, owners, ledger) {
   let pending = 0;
   for (const o of owners) {

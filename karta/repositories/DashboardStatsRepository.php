@@ -160,7 +160,7 @@ class DashboardStatsRepository {
      * Card 4 (backend): Pending Amounts (المبالغ المعلقة).
      *
      * Replaces the frontend N+1 getClientBalance() fan-out with a single period-independent SQL aggregate.
-     * Mirrors dashboard.js:calculatePendingCustomerBalances(), financial.js:getClientBalance(),
+     * Mirrors financial.js:getClientBalance(),
      * and VehicleOwnerListRepository.php:VehicleOwnerListScan::leg():
      *   - deposit                               -> +amount
      *   - withdraw                              -> -amount (signed, NOT -ABS)
