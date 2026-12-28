@@ -2,10 +2,6 @@ import { DBProvider } from './dbProvider.js';
 import { ApiClient } from './apiClient.js';
 
 export const DashboardRepository = {
-  async getCapitalTransactions(username, options = {}) {
-    const all = await DBProvider.getAll('mainCapitalTreasury', { username }, options);
-    return all.filter(t => t && t.deleted_at === null);
-  },
   async getCapitalPage({ limit = 100, cursor = null, search = '', includeBalance = false } = {}, options = {}) {
     const params = new URLSearchParams();
     params.set('limit', String(limit));

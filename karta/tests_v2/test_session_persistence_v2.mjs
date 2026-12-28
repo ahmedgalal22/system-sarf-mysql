@@ -17,7 +17,7 @@
  *        combined with the real ES modules (`ApiClient`, `ServerVerification`,
  *        `SyncService`, `AuthModule`, `DBProvider`, `ReceiptRepository`,
  *        `OfficeRepository`, `ClientRepository`, `TreasuryRepository`,
- *        `DashboardRepository`, `FinancialService`).
+ *        `FinancialService`).
  *
  * Covers all 9 required review scenarios:
  *   1. GET /api/auth/session.php does NOT renew session activity or extend expiration
@@ -577,7 +577,7 @@ describe('4. Scenario 5 — SyncService and Sync-Triggered Automatic Refreshes A
       const { OfficeRepository } = await import('../services/officeRepository.js');
       const { ClientRepository } = await import('../services/clientRepository.js');
       const { TreasuryRepository } = await import('../services/treasuryRepository.js');
-      const { DashboardRepository } = await import('../services/dashboardRepository.js');
+      const { ApiClient } = await import('../services/apiClient.js');
 
       const refreshPromises = [];
       globalThis.window.addEventListener('receipts:changed', (event) => {
@@ -588,7 +588,8 @@ describe('4. Scenario 5 — SyncService and Sync-Triggered Automatic Refreshes A
             OfficeRepository.getAll('admin', options),
             ClientRepository.getAllOwners(options),
             TreasuryRepository.getAll('admin', options),
-            DashboardRepository.getCapitalTransactions('admin', options),
+            // Matches dashboard.js refreshFinancialIfVisible() -> _refreshPeriodCards({ ...options, includePending: true })
+            ApiClient.get('/stats/dashboard-summary.php', options),
           ])
         );
       });
@@ -605,7 +606,11 @@ describe('4. Scenario 5 — SyncService and Sync-Triggered Automatic Refreshes A
       SyncService.stop();
       await Promise.all(refreshPromises);
 
-      assert.ok(capturedRequests.length >= 7, 'Should have captured polls + 5 repository refreshes');
+      assert.ok(capturedRequests.length >= 7, 'Should have captured polls + 5 refresh requests');
+      assert.ok(
+        capturedRequests.some((req) => req.endpoint === '/api/stats/dashboard-summary.php'),
+        'Expected Dashboard period-card refresh request to /api/stats/dashboard-summary.php'
+      );
       for (const req of capturedRequests) {
         assert.equal(
           req.headers['X-Background-Poll'],
