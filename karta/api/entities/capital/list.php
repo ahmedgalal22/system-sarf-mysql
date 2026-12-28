@@ -100,6 +100,12 @@ try {
         ];
         if ($includeBalance) {
             $meta['balance_cents'] = $page['balance_cents'];
+            if (($page['invalid_row_count'] ?? 0) > 0) {
+                $meta['invalid_row_count'] = (int)$page['invalid_row_count'];
+            }
+            if (($page['balance_overflow'] ?? false) === true) {
+                $meta['balance_overflow'] = true;
+            }
         }
 
         jsonSuccess($page['items'], 'OK', 200, $meta);

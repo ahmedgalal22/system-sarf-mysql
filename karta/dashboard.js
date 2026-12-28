@@ -30,6 +30,8 @@ const STATE = {
 };
 
 const CAPITAL_PAGE_SIZE = 100;
+const MAX_CAPITAL_AMOUNT_CENTS = Number.MAX_SAFE_INTEGER; // 9007199254740991 (2^53 - 1)
+const VALID_CAPITAL_TYPES = Object.freeze([TREASURY_ENTRY_TYPE.DEPOSIT, TREASURY_ENTRY_TYPE.WITHDRAW]);
 
 let _isSavingCapital = false; // module-scoped submit lock to prevent double-click submissions
 let _isPrintingCapital = false;
@@ -65,6 +67,8 @@ const _capitalState = {
   hasMore: false,
   nextCursor: null,    // { created_at, id } | null
   balanceCents: null,  // complete-ledger integer cents from server (never summed from loaded page)
+  invalidRowCount: 0,  // count of active invalid legacy rows reported by server
+  balanceOverflow: false, // true when server aggregate exceeds safe integer range
   appliedSearch: '',
   draftSearch: '',
   errorMessage: '',
@@ -269,6 +273,8 @@ function _resetSectionStates() {
   _capitalState.hasMore = false;
   _capitalState.nextCursor = null;
   _capitalState.balanceCents = null;
+  _capitalState.invalidRowCount = 0;
+  _capitalState.balanceOverflow = false;
   _capitalState.appliedSearch = '';
   _capitalState.draftSearch = '';
   _capitalState.errorMessage = '';
@@ -278,17 +284,105 @@ function _resetSectionStates() {
 
 // ─── PRIMARY CAPITAL TREASURY STORAGE LAYER ──────────────────────────────────
 
-async function _addCapitalTransaction(username, type, amount, note, date) {
-  const cents = Money.toCents(amount);
-  if (cents <= 0) throw new Error('❌ يجب أن يكون المبلغ أكبر من صفر');
+/**
+ * Strictly parse a raw Capital decimal input string into positive safe integer cents.
+ * Accepts only canonical positive decimal strings with at most 2 fractional digits:
+ * - No leading/trailing whitespace
+ * - No leading zeros on integer part (except single '0' before decimal, e.g. '0.50')
+ * - No scientific notation, signs, or separators
+ * Uses exact BigInt arithmetic to avoid floating-point rounding drift.
+ * Never calls Money.toCents().
+ */
+function _parseCapitalAmountInputToCents(rawValue) {
+  if (typeof rawValue !== 'string') return null;
+  if (!/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(rawValue)) return null;
+  const [wholePart, fracPart = ''] = rawValue.split('.');
+  const fracPadded = fracPart.padEnd(2, '0');
+  const totalCentsBig = BigInt(wholePart) * 100n + BigInt(fracPadded);
+  if (totalCentsBig <= 0n || totalCentsBig > BigInt(MAX_CAPITAL_AMOUNT_CENTS)) {
+    return null;
+  }
+  const cents = Number(totalCentsBig);
+  if (!Number.isSafeInteger(cents) || cents <= 0 || cents > MAX_CAPITAL_AMOUNT_CENTS) return null;
+  return cents;
+}
+
+/**
+ * Validate a stored Capital row consistently across table rendering and printing.
+ * Requires exact case-sensitive type ('deposit' | 'withdraw') and positive safe integer cents
+ * with no whitespace, no leading zeros, no decimals, and no scientific notation.
+ */
+function _validateCapitalRow(row) {
+  if (!row || typeof row !== 'object') {
+    return { valid: false, reason: 'invalid_row' };
+  }
+  const type = row.type;
+  if (!VALID_CAPITAL_TYPES.includes(type)) {
+    return { valid: false, reason: 'invalid_type' };
+  }
+  const rawAmount = row.amount;
+  let cents;
+  if (typeof rawAmount === 'number') {
+    if (!Number.isSafeInteger(rawAmount) || rawAmount <= 0 || rawAmount > MAX_CAPITAL_AMOUNT_CENTS) {
+      return { valid: false, reason: 'invalid_amount' };
+    }
+    cents = rawAmount;
+  } else if (typeof rawAmount === 'string') {
+    if (!/^[1-9]\d*$/.test(rawAmount)) {
+      return { valid: false, reason: 'invalid_amount' };
+    }
+    cents = Number(rawAmount);
+    if (!Number.isSafeInteger(cents) || cents <= 0 || cents > MAX_CAPITAL_AMOUNT_CENTS) {
+      return { valid: false, reason: 'invalid_amount' };
+    }
+  } else {
+    return { valid: false, reason: 'invalid_amount' };
+  }
+  return {
+    valid: true,
+    type,
+    isDeposit: type === TREASURY_ENTRY_TYPE.DEPOSIT,
+    cents,
+  };
+}
+
+function _formatCapitalIntegrityMessage(invalidRowCount, balanceOverflow) {
+  const hasInvalid = invalidRowCount > 0;
+  if (hasInvalid && balanceOverflow) {
+    return `⚠️ تم رصد ${invalidRowCount} حركة قديمة غير صالحة كما يتجاوز الرصيد النطاق الرقمي الآمن — يرجى المراجعة اليدوية قبل الاعتماد على الرصيد.`;
+  }
+  if (hasInvalid) {
+    return `⚠️ تم رصد ${invalidRowCount} حركة قديمة غير صالحة في سجل الخزنة الرئيسية — تم إخفاء الرصيد لمنع عرض إجمالي غير دقيق.`;
+  }
+  if (balanceOverflow) {
+    return '⚠️ صافي رصيد الخزنة الرئيسية يتجاوز النطاق الرقمي الآمن للعرض الدقيق.';
+  }
+  return '';
+}
+
+async function _addCapitalTransaction(username, type, amountCents, note, date) {
+  if (!VALID_CAPITAL_TYPES.includes(type)) {
+    throw new Error('❌ نوع الحركة غير صالح');
+  }
+  if (
+    typeof amountCents !== 'number' ||
+    !Number.isSafeInteger(amountCents) ||
+    amountCents <= 0 ||
+    amountCents > MAX_CAPITAL_AMOUNT_CENTS
+  ) {
+    throw new Error('❌ يجب أن يكون المبلغ أكبر من صفر وضمن النطاق الرقمي الآمن');
+  }
+  if (typeof date !== 'string' || !_isValidCalendarIsoDate(date)) {
+    throw new Error('❌ تاريخ الحركة غير صالح (YYYY-MM-DD)');
+  }
 
   const payload = {
     id: _uuid(),
     username,
     type, // 'deposit' | 'withdraw'
-    amount: cents,
+    amount: amountCents,
     note: String(note || '').trim() || (type === TREASURY_ENTRY_TYPE.DEPOSIT ? 'إيداع رأس مال' : 'سحب رأس مال'),
-    date: date || _todayISO(),
+    date,
   };
 
   await DashboardRepository.saveTransaction(payload, { username });
@@ -1035,6 +1129,7 @@ function _renderShell() {
               <div>
                 <p class="dashboard-capital-balance-label">رصيد الخزنة الرئيسية الحالي</p>
                 <h3 id="capitalBalanceVal" class="dashboard-capital-balance-value">—</h3>
+                <p id="capitalIntegrityMsg" class="dashboard-filter-msg hidden" role="alert"></p>
               </div>
               <div class="dashboard-capital-actions">
                 <button id="btnCapitalDeposit" type="button" class="dashboard-btn dashboard-btn-success">➕ إيداع رأس مال</button>
@@ -1446,19 +1541,41 @@ function _renderSummaryCards() {
 }
 
 function _parseCapitalBalanceCents(meta) {
-  if (!meta || typeof meta !== 'object' || !Object.prototype.hasOwnProperty.call(meta, 'balance_cents')) {
-    return { present: false, valid: false, value: null };
+  if (!meta || typeof meta !== 'object') {
+    return { present: false, valid: false, value: null, invalidRowCount: 0, balanceOverflow: false };
+  }
+  const hasInvalidCount = Object.prototype.hasOwnProperty.call(meta, 'invalid_row_count');
+  let invalidRowCount = 0;
+  if (hasInvalidCount) {
+    const rawCount = meta.invalid_row_count;
+    if (typeof rawCount !== 'number' || !Number.isSafeInteger(rawCount) || rawCount < 0) {
+      return { present: true, valid: false, value: null, invalidRowCount: 0, balanceOverflow: false };
+    }
+    invalidRowCount = rawCount;
+  }
+  const hasOverflow = Object.prototype.hasOwnProperty.call(meta, 'balance_overflow');
+  const balanceOverflow = hasOverflow && meta.balance_overflow === true;
+  if (hasOverflow && typeof meta.balance_overflow !== 'boolean') {
+    return { present: true, valid: false, value: null, invalidRowCount, balanceOverflow: false };
+  }
+  const hasBalance = Object.prototype.hasOwnProperty.call(meta, 'balance_cents');
+  if (!hasBalance && !hasInvalidCount && !hasOverflow) {
+    return { present: false, valid: false, value: null, invalidRowCount: 0, balanceOverflow: false };
+  }
+  if (invalidRowCount > 0 || balanceOverflow) {
+    return { present: true, valid: false, value: null, invalidRowCount, balanceOverflow };
   }
   const raw = meta.balance_cents;
   if (typeof raw !== 'number' || !Number.isSafeInteger(raw)) {
-    return { present: true, valid: false, value: null };
+    return { present: true, valid: false, value: null, invalidRowCount: 0, balanceOverflow: false };
   }
-  return { present: true, valid: true, value: raw };
+  return { present: true, valid: true, value: raw, invalidRowCount: 0, balanceOverflow: false };
 }
 
 function _renderCapitalSectionDOM() {
   const tableBody = document.getElementById('capitalTableBody');
   const balanceValEl = document.getElementById('capitalBalanceVal');
+  const integrityMsgEl = document.getElementById('capitalIntegrityMsg');
   const searchInput = document.getElementById('capitalSearchInput');
   const infoEl = document.getElementById('capitalPaginationInfo');
   const loadMoreBtn = document.getElementById('btnLoadMoreCapital');
@@ -1468,13 +1585,33 @@ function _renderCapitalSectionDOM() {
     searchInput.value = _capitalState.draftSearch;
   }
 
+  const integrityMsg = _formatCapitalIntegrityMessage(
+    _capitalState.invalidRowCount,
+    _capitalState.balanceOverflow
+  );
+
   if (balanceValEl) {
-    if (_capitalState.balanceCents !== null && Number.isSafeInteger(_capitalState.balanceCents)) {
+    if (
+      _capitalState.invalidRowCount === 0 &&
+      !_capitalState.balanceOverflow &&
+      _capitalState.balanceCents !== null &&
+      Number.isSafeInteger(_capitalState.balanceCents)
+    ) {
       balanceValEl.textContent = `${Money.fmtCents(_capitalState.balanceCents)} جنيه`;
     } else if (_capitalState.loading && !_capitalState.initialized) {
       balanceValEl.textContent = '...';
     } else {
       balanceValEl.textContent = '—';
+    }
+  }
+
+  if (integrityMsgEl) {
+    if (integrityMsg) {
+      integrityMsgEl.textContent = integrityMsg;
+      integrityMsgEl.classList.remove('hidden');
+    } else {
+      integrityMsgEl.textContent = '';
+      integrityMsgEl.classList.add('hidden');
     }
   }
 
@@ -1547,8 +1684,27 @@ function _renderCapitalSectionDOM() {
   // Render strictly in deterministic server order (created_at DESC, id DESC)
   tableBody.innerHTML = _capitalState.items.map(t => {
     if (!t) return '';
-    const isDeposit = t.type === TREASURY_ENTRY_TYPE.DEPOSIT;
-    const amountFormatted = Money.fmt(Money.toDecimal(t.amount));
+    const check = _validateCapitalRow(t);
+    if (!check.valid) {
+      const rawTypeTitle = _esc(t.type === undefined ? '' : String(t.type));
+      const rawAmtTitle = _esc(t.amount === undefined ? '' : String(t.amount));
+      return `
+      <tr>
+        <td>${_esc(t.date)}</td>
+        <td style="text-align:center;" title="${rawTypeTitle}"><span class="dashboard-withdraw-label" style="background:#fef3c7;color:#92400e;">غير صالح</span></td>
+        <td class="font-bold text-danger" style="text-align:right;" title="${rawAmtTitle}">بيانات غير صالحة</td>
+        <td style="color:#4b5563; max-width:250px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${_esc(t.note)}">${_esc(t.note)}</td>
+        <td style="text-align:center; color:#6b7280;">${_esc(t.created_by)}</td>
+        <td style="text-align:center;" class="no-print">
+          <button type="button" data-action="delete-capital" data-id="${_esc(t.id)}" style="background:none;border:none;cursor:pointer;font-size:0.875rem;" title="حذف الحركة">
+            🗑️
+          </button>
+        </td>
+      </tr>
+    `;
+    }
+    const isDeposit = check.isDeposit;
+    const amountFormatted = Money.fmtCents(check.cents);
     const typeLabel = isDeposit ? 'إيداع' : 'سحب';
     const labelClass = isDeposit ? 'dashboard-deposit-label' : 'dashboard-withdraw-label';
 
@@ -1649,6 +1805,8 @@ async function _loadCapitalPage({ reset = true, includeBalance = true, passive =
     if (reset) {
       if (reqIncludeBalance) {
         _capitalState.balanceCents = null;
+        _capitalState.invalidRowCount = 0;
+        _capitalState.balanceOverflow = false;
       }
       _capitalState.errorMessage = err?.message || 'تعذر تحميل حركات الخزنة الرئيسية';
     } else {
@@ -1669,13 +1827,17 @@ async function _loadCapitalPage({ reset = true, includeBalance = true, passive =
   const { items, meta } = result;
   const bal = _parseCapitalBalanceCents(meta);
   if (bal.present) {
+    _capitalState.invalidRowCount = bal.invalidRowCount;
+    _capitalState.balanceOverflow = bal.balanceOverflow;
     if (bal.valid) {
       _capitalState.balanceCents = bal.value;
-    } else if (reset) {
+    } else if (reset || bal.invalidRowCount > 0 || bal.balanceOverflow) {
       _capitalState.balanceCents = null;
     }
   } else if (reset && reqIncludeBalance) {
     _capitalState.balanceCents = null;
+    _capitalState.invalidRowCount = 0;
+    _capitalState.balanceOverflow = false;
   }
 
   if (reset) {
@@ -1760,32 +1922,28 @@ async function _printCapitalTreasury() {
       return;
     }
 
+    let invalidCount = 0;
+    const validatedRows = [];
+    for (const t of rows) {
+      if (!t) continue;
+      const check = _validateCapitalRow(t);
+      if (!check.valid) {
+        invalidCount += 1;
+        continue;
+      }
+      validatedRows.push({ row: t, check });
+    }
+    if (invalidCount > 0) {
+      throw new Error(`❌ تعذر الطباعة: تم رصد ${invalidCount} حركة قديمة غير صالحة في سجل الخزنة الرئيسية — يرجى المراجعة اليدوية أولاً`);
+    }
+
     let tableRows = '';
     let totalInCents = 0;
     let totalOutCents = 0;
 
-    for (const t of rows) {
-      if (!t) continue;
-      const isDeposit = t.type === TREASURY_ENTRY_TYPE.DEPOSIT;
-      const rawAmount = t.amount;
-      let rawCents;
-      if (typeof rawAmount === 'number') {
-        if (!Number.isSafeInteger(rawAmount)) {
-          throw new Error('❌ بيانات الطباعة غير صالحة: مبلغ غير صحيح أو غير آمن');
-        }
-        rawCents = rawAmount;
-      } else if (typeof rawAmount === 'string') {
-        const trimmedAmount = rawAmount.trim();
-        if (!/^-?\d+$/.test(trimmedAmount)) {
-          throw new Error('❌ بيانات الطباعة غير صالحة: مبلغ غير صحيح');
-        }
-        rawCents = Number(trimmedAmount);
-        if (!Number.isSafeInteger(rawCents)) {
-          throw new Error('❌ بيانات الطباعة غير صالحة: مبلغ غير آمن');
-        }
-      } else {
-        throw new Error('❌ بيانات الطباعة غير صالحة: مبلغ مفقود أو غير صحيح');
-      }
+    for (const { row: t, check } of validatedRows) {
+      const isDeposit = check.isDeposit;
+      const rawCents = check.cents;
 
       if (isDeposit) {
         totalInCents += rawCents;
@@ -1913,18 +2071,23 @@ async function _saveCapitalTransactionFromModal() {
   const noteEl = document.getElementById('dashModalNote');
   const msgEl = document.getElementById('dashModalMsg');
 
-  const amount = parseFloat(amountEl?.value) || 0;
-  const date = dateEl?.value || '';
+  const rawAmount = typeof amountEl?.value === 'string' ? amountEl.value : '';
+  const amountCents = _parseCapitalAmountInputToCents(rawAmount);
+  const date = typeof dateEl?.value === 'string' ? dateEl.value.trim() : '';
   const note = noteEl?.value || '';
 
   if (msgEl) { msgEl.textContent = ''; msgEl.classList.add('hidden'); }
 
-  if (amount <= 0) {
-    if (msgEl) { msgEl.textContent = '❌ الرجاء إدخال مبلغ صحيح أكبر من صفر'; msgEl.classList.remove('hidden'); }
+  if (!VALID_CAPITAL_TYPES.includes(_modalTransactionType)) {
+    if (msgEl) { msgEl.textContent = '❌ نوع الحركة غير صالح'; msgEl.classList.remove('hidden'); }
     return;
   }
-  if (!date) {
-    if (msgEl) { msgEl.textContent = '❌ الرجاء اختيار التاريخ'; msgEl.classList.remove('hidden'); }
+  if (amountCents === null) {
+    if (msgEl) { msgEl.textContent = '❌ الرجاء إدخال مبلغ صحيح أكبر من صفر بحد أقصى خانتين عشريتين'; msgEl.classList.remove('hidden'); }
+    return;
+  }
+  if (!_isValidCalendarIsoDate(date)) {
+    if (msgEl) { msgEl.textContent = '❌ الرجاء اختيار تاريخ صحيح (YYYY-MM-DD)'; msgEl.classList.remove('hidden'); }
     return;
   }
 
@@ -1938,7 +2101,7 @@ async function _saveCapitalTransactionFromModal() {
 
   try {
     const username = _currentUsername();
-    await _addCapitalTransaction(username, _modalTransactionType, amount, note, date);
+    await _addCapitalTransaction(username, _modalTransactionType, amountCents, note, date);
     _closeCapitalModal();
   } catch (err) {
     if (msgEl) { msgEl.textContent = err.message || '❌ حدث خطأ غير متوقع'; msgEl.classList.remove('hidden'); }

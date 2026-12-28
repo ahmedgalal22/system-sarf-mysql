@@ -76,6 +76,7 @@ function registerId(id) {
   'svgCollapseArrow',
   'capitalTableBody',
   'capitalBalanceVal',
+  'capitalIntegrityMsg',
   'capitalSearchInput',
   'btnCapitalSearch',
   'btnCapitalClearSearch',
@@ -929,4 +930,257 @@ print(json.dumps({
     good_leap: true,
     good_plain: true,
   });
+});
+
+test('24. Capital modal strict raw-string amount parsing, safe range, date & type validation (never calls Money.toCents)', async () => {
+  const dashSrc = fs.readFileSync('karta/dashboard.js', 'utf8');
+  const dashCodeOnly = dashSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  assert.ok(!dashCodeOnly.includes('Money.toCents'), 'dashboard.js must NEVER call Money.toCents() for Capital conversion');
+
+  const dataset = createCapitalDataset(3);
+  const postedBodies = [];
+  makeCapitalServer(dataset, { loginUser: 'alice-cap-val' });
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).includes('entities/capital/create.php') && init.body) {
+      postedBodies.push(JSON.parse(init.body));
+    }
+    return prevFetch(url, init);
+  };
+
+  try {
+    await AuthModule.login('alice-cap-val', 'pw');
+    await initDashboardPage();
+    syncCollapsedFromShell();
+    if (elementsById.get('capitalContent').classList.contains('hidden')) {
+      await dispatchDocClick('capitalHeader');
+    }
+
+    const msgEl = elementsById.get('dashModalMsg');
+    const amtEl = elementsById.get('dashModalAmount');
+    const dateEl = elementsById.get('dashModalDate');
+    const noteEl = elementsById.get('dashModalNote');
+
+    const invalidAmounts = [
+      '', '   ', ' 100', '100 ', ' 100.50 ', '100\n', '\t100',
+      '0', '0.0', '0.00', '01', '0100', '0100.50', '00.50',
+      '-10', '-0.01', '12.345', '12.', '.5',
+      '1e5', '1E5', '1,000', 'abc', '90071992547409.92', '999999999999999.99',
+      '100 EGP', '+50',
+    ];
+    for (const bad of invalidAmounts) {
+      amtEl.value = bad;
+      dateEl.value = '2026-12-19';
+      noteEl.value = 'اختبار مرفوض';
+      await dispatchDocClick('btnDashModalSave');
+      assert.equal(postedBodies.length, 0, `Amount "${bad}" must be rejected client-side`);
+      assert.ok(msgEl.textContent.length > 0, `Amount "${bad}" must show an Arabic error message`);
+    }
+
+    // Invalid calendar dates
+    for (const badDate of ['', '2026-02-29', '2026-13-01', '19-12-2026', '2026-12-32']) {
+      amtEl.value = '100.00';
+      dateEl.value = badDate;
+      await dispatchDocClick('btnDashModalSave');
+      assert.equal(postedBodies.length, 0, `Date "${badDate}" must be rejected client-side`);
+      assert.ok(msgEl.textContent.length > 0, `Date "${badDate}" must show an Arabic error message`);
+    }
+
+    // Valid minimum (0.01 -> 1 cent)
+    amtEl.value = '0.01';
+    dateEl.value = '2026-12-19';
+    noteEl.value = 'أقل مبلغ';
+    await dispatchDocClick('btnDashModalSave');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(postedBodies.length, 1);
+    assert.equal(postedBodies[0].amount, 1);
+    assert.equal(postedBodies[0].type, 'deposit');
+    assert.match(postedBodies[0].id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+
+    // Valid 2-decimal precision string (no float drift: 19.99 -> 1999) + leap day
+    amtEl.value = '19.99';
+    dateEl.value = '2024-02-29';
+    noteEl.value = 'اختبار دقة';
+    await dispatchDocClick('btnDashModalSave');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(postedBodies.at(-1).amount, 1999);
+    assert.equal(postedBodies.at(-1).date, '2024-02-29');
+
+    // Valid 1-decimal string (12.5 -> 1250) and canonical leading zero before decimal (0.50 -> 50)
+    amtEl.value = '12.5';
+    dateEl.value = '2026-12-19';
+    noteEl.value = 'خانة عشرية واحدة';
+    await dispatchDocClick('btnDashModalSave');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(postedBodies.at(-1).amount, 1250);
+
+    amtEl.value = '0.50';
+    dateEl.value = '2026-12-19';
+    noteEl.value = 'نصف جنيه';
+    await dispatchDocClick('btnDashModalSave');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(postedBodies.at(-1).amount, 50);
+
+    // Valid exact max safe integer boundary: 90071992547409.91 -> 9007199254740991
+    amtEl.value = '90071992547409.91';
+    dateEl.value = '2026-12-19';
+    noteEl.value = 'أقصى مبلغ آمن';
+    await dispatchDocClick('btnDashModalSave');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(postedBodies.at(-1).amount, 9007199254740991);
+    assert.equal(Number.isSafeInteger(postedBodies.at(-1).amount), true);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('25. Capital balance integrity flags (invalid rows, overflow, BOTH simultaneous) and legacy invalid row rendering', async () => {
+  const mixedRows = [
+    { id: 10, type: 'deposit', amount: 50123, note: 'سليم', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:10.000', deleted_at: null },
+    { id: 9, type: 'Deposit', amount: 25000, note: 'نوع خاطئ بحرف كبير', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:09.000', deleted_at: null },
+    { id: 8, type: 'withdraw', amount: -500, note: 'مبلغ سالب قديم', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:08.000', deleted_at: null },
+    { id: 7, type: 'deposit', amount: 0, note: 'مبلغ صفري قديم', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:07.000', deleted_at: null },
+  ];
+  let currentMeta = { limit: 100, has_more: false, next_cursor: null, balance_cents: null, invalid_row_count: 3 };
+
+  makeCapitalServer(mixedRows, {
+    loginUser: 'alice-integrity',
+    listInterceptor: async () => jsonResp({
+      success: true,
+      data: mixedRows,
+      meta: currentMeta,
+    }),
+  });
+
+  await AuthModule.login('alice-integrity', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+
+  const balEl = elementsById.get('capitalBalanceVal');
+  const integrityEl = elementsById.get('capitalIntegrityMsg');
+  const tbodyHtml = elementsById.get('capitalTableBody').innerHTML;
+
+  // Case A: invalid_row_count only
+  assert.equal(balEl.textContent, '—');
+  assert.ok(integrityEl && !integrityEl.classList.contains('hidden'), 'Integrity warning must be visible');
+  assert.ok(integrityEl.textContent.includes('3'), 'Integrity warning must report exact invalid count');
+  assert.ok(tbodyHtml.includes('غير صالح'), 'Invalid legacy rows must remain visible with explicit label');
+  assert.ok(tbodyHtml.includes('بيانات غير صالحة'), 'Invalid legacy rows must never coerce to 0.00');
+  assert.ok(tbodyHtml.includes('data-id="9"') && tbodyHtml.includes('data-id="8"') && tbodyHtml.includes('data-id="7"'), 'Delete buttons must remain available for invalid legacy rows');
+  assert.ok(!tbodyHtml.includes('0.00'), 'Invalid zero/negative rows must never display 0.00');
+  assert.ok(!tbodyHtml.includes('سحب</span></td>\n        <td class="font-bold text-danger" style="direction:ltr;unicode-bidi:embed;text-align:right;">-250.00'), 'Invalid type "Deposit" must never render as سحب');
+
+  // Case B: balance_overflow only
+  currentMeta = { limit: 100, has_more: false, next_cursor: null, balance_cents: null, balance_overflow: true };
+  await dispatchWinEvent('capital:changed');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(balEl.textContent, '—');
+  assert.ok(!integrityEl.classList.contains('hidden'));
+  assert.ok(integrityEl.textContent.includes('النطاق الرقمي الآمن'));
+
+  // Case C: BOTH invalid_row_count > 0 AND balance_overflow === true simultaneously
+  currentMeta = { limit: 100, has_more: false, next_cursor: null, balance_cents: null, invalid_row_count: 2, balance_overflow: true };
+  await dispatchWinEvent('capital:changed');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(balEl.textContent, '—');
+  assert.ok(!integrityEl.classList.contains('hidden'));
+  assert.ok(integrityEl.textContent.includes('2'), 'Simultaneous warning must preserve invalid_row_count');
+  assert.ok(integrityEl.textContent.includes('النطاق الرقمي الآمن'), 'Simultaneous warning must preserve balance_overflow');
+
+  // Case D: Clean response clears warning and displays balance again
+  currentMeta = { limit: 100, has_more: false, next_cursor: null, balance_cents: 50123 };
+  await dispatchWinEvent('capital:changed');
+  await new Promise((r) => setImmediate(r));
+  assert.ok(balEl.textContent.includes('501.23'));
+  assert.ok(integrityEl.classList.contains('hidden'), 'Integrity warning must hide once server returns clean balance');
+});
+
+test('26. Print aborts with Arabic alert when any row is invalid (bad type, non-positive, fractional, unsafe)', async () => {
+  const invalidPrintDatasets = [
+    { label: 'case-mismatched type Deposit', rows: [{ id: 1, type: 'Deposit', amount: 1000, note: 'bad', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000' }] },
+    { label: 'unknown type adjust', rows: [{ id: 2, type: 'adjust', amount: 1000, note: 'bad', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000' }] },
+    { label: 'zero amount', rows: [{ id: 3, type: 'deposit', amount: 0, note: 'bad', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000' }] },
+    { label: 'negative amount', rows: [{ id: 4, type: 'withdraw', amount: -100, note: 'bad', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000' }] },
+    { label: 'fractional string amount', rows: [{ id: 5, type: 'deposit', amount: '12.50', note: 'bad', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000' }] },
+    { label: 'unsafe integer string amount', rows: [{ id: 6, type: 'deposit', amount: '9007199254740992', note: 'bad', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000' }] },
+    { label: 'whitespace-padded string amount', rows: [{ id: 7, type: 'deposit', amount: ' 1000 ', note: 'bad', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000' }] },
+    { label: 'leading-zero string amount', rows: [{ id: 8, type: 'deposit', amount: '0100', note: 'bad', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000' }] },
+    { label: 'scientific notation string amount', rows: [{ id: 9, type: 'deposit', amount: '1e3', note: 'bad', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000' }] },
+  ];
+
+  for (const tc of invalidPrintDatasets) {
+    printCalls.length = 0;
+    alerts.length = 0;
+    makeCapitalServer(tc.rows, {
+      loginUser: 'alice-print-bad',
+      listInterceptor: async (u) => {
+        if (u.includes('mode=print')) {
+          return jsonResp({ success: true, data: tc.rows, meta: { mode: 'print', total: tc.rows.length } });
+        }
+        return jsonResp({ success: true, data: tc.rows, meta: { limit: 100, has_more: false, next_cursor: null, balance_cents: null, invalid_row_count: 1 } });
+      },
+    });
+    await AuthModule.login('alice-print-bad', 'pw');
+    await initDashboardPage();
+    syncCollapsedFromShell();
+    if (elementsById.get('capitalContent').classList.contains('hidden')) {
+      await dispatchDocClick('capitalHeader');
+    }
+    await dispatchDocClick('btnPrintCapital');
+    assert.equal(printCalls.length, 0, `Print must abort for ${tc.label}`);
+    assert.equal(alerts.length, 1, `Print must alert for ${tc.label}`);
+    assert.ok(alerts[0].includes('تعذر الطباعة') && alerts[0].includes('غير صالحة'), `Unexpected alert for ${tc.label}: ${alerts[0]}`);
+  }
+});
+
+test('27. Backend Capital hardening static contracts (create, list, delete, MainCapitalRepository)', async () => {
+  const repoSrc = fs.readFileSync('karta/repositories/MainCapitalRepository.php', 'utf8');
+  const createSrc = fs.readFileSync('karta/api/entities/capital/create.php', 'utf8');
+  const listSrc = fs.readFileSync('karta/api/entities/capital/list.php', 'utf8');
+  const deleteSrc = fs.readFileSync('karta/api/entities/capital/delete.php', 'utf8');
+
+  // MainCapitalRepository contracts
+  assert.ok(repoSrc.includes("MAX_AMOUNT_CENTS_STR = '9007199254740991'"), 'Must use exact string max safe integer');
+  assert.ok(repoSrc.includes('function validateCreatePayload'), 'Must centralize strict payload validation');
+  assert.ok(repoSrc.includes('function getBalanceSummary'), 'Must provide getBalanceSummary()');
+  assert.ok(repoSrc.includes('BINARY type = \'deposit\''), 'Must compare type case-sensitively using BINARY');
+  assert.ok(repoSrc.includes('BINARY type = \'withdraw\''), 'Must compare type case-sensitively using BINARY');
+  assert.ok(repoSrc.includes("BINARY type NOT IN ('deposit', 'withdraw')"), 'Must flag case/unknown types with BINARY');
+  assert.ok(repoSrc.includes('amount <= {$maxAmountSql}'), 'Must exclude oversized rows > MAX_AMOUNT_CENTS_STR from balance sum');
+  assert.ok(repoSrc.includes('amount > {$maxAmountSql}'), 'Must count oversized rows > MAX_AMOUNT_CENTS_STR as invalid');
+  assert.ok(repoSrc.includes('$rawAmount > PHP_INT_MAX'), 'Must only emit 32-bit overflow message when float actually exceeds PHP_INT_MAX');
+  assert.ok(!/CAST\s*\([^)]*AS\s+SIGNED\)/i.test(repoSrc), 'Must NOT use SQL CAST(... AS SIGNED)');
+  assert.ok(!repoSrc.includes('intval('), 'MainCapitalRepository must NOT use intval()');
+  assert.ok(repoSrc.includes('$this->getBalanceSummary($username)'), 'getBalanceCents & getPage must delegate to getBalanceSummary()');
+  assert.ok(repoSrc.includes('PHP_INT_SIZE < 8'), 'Must explicitly guard 32-bit PHP integer limits');
+  assert.ok(repoSrc.includes('checkdate('), 'Must validate calendar dates in backend');
+
+  // create.php contracts
+  assert.ok(createSrc.includes('array_keys($body) === range(0, count($body) - 1)'), 'create.php must reject non-object JSON arrays');
+  assert.ok(createSrc.includes('InvalidArgumentException'), 'create.php must map InvalidArgumentException to 400');
+  assert.ok(createSrc.includes('$isIntegrityViolation && $driverCode === 1062'), 'create.php must require SQLSTATE 23000 AND driver code 1062');
+  assert.ok(createSrc.includes('uq_uuid') && createSrc.includes('409'), 'create.php must verify uq_uuid/uuid key before mapping to 409');
+  assert.ok(createSrc.includes('catch (Throwable'), 'create.php must catch Throwable and return generic 500');
+
+  // dashboard.js strict parser & row validator consistency
+  const dashSrc = fs.readFileSync('karta/dashboard.js', 'utf8');
+  assert.ok(dashSrc.includes('/^(?:0|[1-9]\\d*)(?:\\.\\d{1,2})?$/'), 'Modal amount parser must reject leading zeros on integer part');
+  const parseFnMatch = dashSrc.match(/function _parseCapitalAmountInputToCents[\s\S]*?\n\}/);
+  const validateFnMatch = dashSrc.match(/function _validateCapitalRow[\s\S]*?\n\}/);
+  assert.ok(parseFnMatch && !parseFnMatch[0].includes('.trim('), '_parseCapitalAmountInputToCents must reject whitespace instead of trimming');
+  assert.ok(validateFnMatch && !validateFnMatch[0].includes('.trim('), '_validateCapitalRow must reject whitespace instead of trimming');
+
+  // list.php contracts
+  assert.ok(listSrc.includes("$meta['invalid_row_count']"), 'list.php must emit invalid_row_count when > 0');
+  assert.ok(listSrc.includes("$meta['balance_overflow'] = true"), 'list.php must emit balance_overflow when true');
+
+  // delete.php contracts
+  assert.ok(!deleteSrc.includes('intval('), 'delete.php must NOT use intval()');
+  assert.ok(deleteSrc.includes('array_keys($body) === range(0, count($body) - 1)'), 'delete.php must reject non-object JSON arrays');
+  assert.ok(deleteSrc.includes('/\\A[1-9][0-9]*\\z/'), 'delete.php must strictly accept canonical positive digit strings');
+  assert.ok(deleteSrc.includes('4294967295'), 'delete.php must enforce INT UNSIGNED upper bound');
+  assert.ok(deleteSrc.includes('catch (Throwable'), 'delete.php must catch Throwable and return generic 500');
 });
