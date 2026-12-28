@@ -363,7 +363,10 @@ function runCapitalEndpoint(array $spec): array {
     if (!is_resource($proc)) {
         throw new RuntimeException('Failed to spawn worker process');
     }
-    fwrite($pipes[0], json_encode($spec, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    fwrite($pipes[0], json_encode(
+        $spec,
+        JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION
+    ));
     fclose($pipes[0]);
     $stdout = (string) stream_get_contents($pipes[1]);
     fclose($pipes[1]);
