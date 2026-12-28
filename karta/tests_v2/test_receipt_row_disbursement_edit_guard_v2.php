@@ -1102,4 +1102,135 @@ guardAssert($saved38R3['disbursement_status'] === 'paid', 'Scenario 38d: disburs
 guardAssert($sDb->treasury === $sSnapT && $sDb->ledger === $sSnapL, 'Scenario 38d: movements byte-for-byte identical');
 $passed += 1;
 
+// ─────────────────────────────────────────────────────────────────────────────
+// SCENARIO 39: VehicleLedgerRepository::resolveOfficeForRow()
+//   - Normalized name matching (trim, collapse whitespace, case folding)
+//   - office_id fallback when row office name is empty or renamed/stale
+//   - Name match takes priority over stale office_id
+//   - Returns null when no active office resolves
+// ─────────────────────────────────────────────────────────────────────────────
+$resolveOffices = [
+    ['id' => 10, 'username' => 'u1', 'name' => 'مكتب السلام',  'deleted_at' => null],
+    ['id' => 20, 'username' => 'u1', 'name' => 'Office Alpha', 'deleted_at' => null],
+];
+
+$r39NameNorm = VehicleLedgerRepository::resolveOfficeForRow(
+    ['office' => '  مكتب   السلام  ', 'office_id' => 20],
+    $resolveOffices
+);
+guardAssert($r39NameNorm !== null && (int)$r39NameNorm['id'] === 10, 'Scenario 39a: trimmed/collapsed Arabic name matches active office and takes priority over stale office_id');
+
+$r39CaseNorm = VehicleLedgerRepository::resolveOfficeForRow(
+    ['office' => '  office   ALPHA  '],
+    $resolveOffices
+);
+guardAssert($r39CaseNorm !== null && (int)$r39CaseNorm['id'] === 20, 'Scenario 39b: case-insensitive collapsed whitespace name matches active office');
+
+$r39EmptyFallback = VehicleLedgerRepository::resolveOfficeForRow(
+    ['office' => '   ', 'office_id' => 20],
+    $resolveOffices
+);
+guardAssert($r39EmptyFallback !== null && (int)$r39EmptyFallback['id'] === 20, 'Scenario 39c: empty office name falls back to office_id');
+
+$r39RenamedFallback = VehicleLedgerRepository::resolveOfficeForRow(
+    ['office' => 'مكتب قديم بعد التغيير', 'office_id' => 10],
+    $resolveOffices
+);
+guardAssert($r39RenamedFallback !== null && (int)$r39RenamedFallback['id'] === 10, 'Scenario 39d: unmatched renamed office name falls back to office_id');
+
+$r39Unresolved = VehicleLedgerRepository::resolveOfficeForRow(
+    ['office' => 'مكتب غير موجود', 'office_id' => 999],
+    $resolveOffices
+);
+guardAssert($r39Unresolved === null, 'Scenario 39e: unknown name and unknown office_id return null');
+
+$r39EmptyBoth = VehicleLedgerRepository::resolveOfficeForRow(
+    ['office' => '', 'office_id' => 0],
+    $resolveOffices
+);
+guardAssert($r39EmptyBoth === null, 'Scenario 39f: empty name and invalid office_id return null');
+$passed += 1;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SCENARIO 40: ReceiptRepository::validateRowDisbursementPair()
+//   - Single active treasury + ledger pair accepted
+//   - Duplicate (>1) active treasury rows rejected (RESULT_INCONSISTENT_LEDGER)
+//   - Duplicate (>1) active vehicle_ledger rows rejected
+//   - Reversed and soft-deleted historical rows ignored
+//   - Reversed-only rows accepted when expectedState === 'unpaid'
+// ─────────────────────────────────────────────────────────────────────────────
+$pClock = '2026-12-21 12:00:00.000';
+[$pDb, $pReceiptRepo, $pTreasuryRepo, $pLedgerRepo, $pOfficeRepo] = makeWorld($pClock);
+$pPayRes = runTx($pDb, fn() => $pReceiptRepo->transitionRowDisbursementStatus(50, 'r3', 'paid', 'u1', $pTreasuryRepo, $pLedgerRepo, $pOfficeRepo));
+guardAssert($pPayRes['code'] === ReceiptRepository::RESULT_OK, 'Scenario 40 setup: initial r3 disbursement succeeds');
+$r3RefId = ReceiptRepository::buildRowDisbursementRefId(50, 'r3');
+$r3ExpectedCents = VehicleLedgerRepository::calculateRowNetAndSarfCents(
+    array_values(array_filter(json_decode($pDb->receipts[50]['rows'], true), fn($r) => $r['row_id'] === 'r3'))[0]
+)['total_cents'];
+
+// 40a. Exactly one active pair is accepted
+$pairOk = ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo);
+guardAssert($pairOk['valid'] === true && count($pairOk['treasury']) === 1 && count($pairOk['ledger']) === 1, 'Scenario 40a: single active pair is valid');
+
+// 40b. Reversed and soft-deleted rows alongside the active pair are ignored
+$origPairT = reset($pDb->treasury);
+$origPairL = reset($pDb->ledger);
+$pDb->treasury[9001] = array_merge($origPairT, ['id' => 9001, 'is_reversed' => 1, 'deleted_at' => null]);
+$pDb->treasury[9002] = array_merge($origPairT, ['id' => 9002, 'is_reversed' => 0, 'deleted_at' => '2026-12-21 12:01:00.000']);
+$pDb->ledger[9001]   = array_merge($origPairL, ['id' => 9001, 'is_reversed' => 1, 'deleted_at' => null]);
+$pDb->ledger[9002]   = array_merge($origPairL, ['id' => 9002, 'is_reversed' => 0, 'deleted_at' => '2026-12-21 12:01:00.000']);
+$pairWithHist = ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo);
+guardAssert($pairWithHist['valid'] === true, 'Scenario 40b: reversed and soft-deleted rows are excluded from active pair validation');
+
+// 40c. Duplicate (>1) active treasury rows rejected directly and via transitionRowDisbursementStatus
+$pDb->treasury[9003] = array_merge($origPairT, ['id' => 9003, 'is_reversed' => 0, 'deleted_at' => null]);
+$dupTreasuryCheck = ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo);
+guardAssert($dupTreasuryCheck['valid'] === false, 'Scenario 40c: duplicate active treasury rows must fail validation');
+$dupTransition = runTx($pDb, fn() => $pReceiptRepo->transitionRowDisbursementStatus(50, 'r3', 'paid', 'u1', $pTreasuryRepo, $pLedgerRepo, $pOfficeRepo));
+guardAssert($dupTransition['code'] === ReceiptRepository::RESULT_INCONSISTENT_LEDGER, 'Scenario 40c: duplicate active treasury rows return RESULT_INCONSISTENT_LEDGER');
+unset($pDb->treasury[9003]);
+
+// 40d. Duplicate (>1) active vehicle_ledger rows rejected
+$pDb->ledger[9003] = array_merge($origPairL, ['id' => 9003, 'is_reversed' => 0, 'deleted_at' => null]);
+$dupLedgerCheck = ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo);
+guardAssert($dupLedgerCheck['valid'] === false, 'Scenario 40d: duplicate active vehicle_ledger rows must fail validation');
+unset($pDb->ledger[9003]);
+
+// 40e. Reversed-only rows accepted when expectedState === 'unpaid'
+$origTKey = array_key_first($pDb->treasury);
+$origLKey = array_key_first($pDb->ledger);
+$pDb->treasury[$origTKey]['is_reversed'] = 1;
+$pDb->ledger[$origLKey]['is_reversed'] = 1;
+$unpaidRevCheck = ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'unpaid', 0, '10', $pTreasuryRepo, $pLedgerRepo);
+guardAssert($unpaidRevCheck['valid'] === true && $unpaidRevCheck['treasury'] === [] && $unpaidRevCheck['ledger'] === [], 'Scenario 40e: reversed-only rows are valid for unpaid state');
+$passed += 1;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SCENARIO 41: OfficeRepository::getAllByUsername()
+//   - Returns active offices for requested username only
+//   - Excludes soft-deleted offices and other users' active offices
+//   - Soft-deleted office cannot be resolved for new row disbursements
+// ─────────────────────────────────────────────────────────────────────────────
+$oClock = '2026-12-22 09:00:00.000';
+[$oDb, $oReceiptRepo, $oTreasuryRepo, $oLedgerRepo, $oOfficeRepo] = makeWorld($oClock);
+$oDb->offices[] = ['id' => 30, 'username' => 'u1', 'name' => 'مكتب محذوف', 'deleted_at' => '2026-12-01 00:00:00.000'];
+$oDb->offices[] = ['id' => 40, 'username' => 'u2', 'name' => 'مكتب مستخدم آخر', 'deleted_at' => null];
+
+$u1Offices = $oOfficeRepo->getAllByUsername('u1');
+$u1OfficeIds = array_map(fn($o) => (int)$o['id'], $u1Offices);
+sort($u1OfficeIds);
+guardAssert($u1OfficeIds === [10, 20], 'Scenario 41a: getAllByUsername(u1) returns only active u1 offices (excludes deleted 30 and u2 office 40)');
+
+$u2Offices = $oOfficeRepo->getAllByUsername('u2');
+$u2OfficeIds = array_map(fn($o) => (int)$o['id'], $u2Offices);
+guardAssert($u2OfficeIds === [40], 'Scenario 41b: getAllByUsername(u2) returns only u2 active offices');
+
+// Paying a row linked solely to soft-deleted office 30 must be rejected with RESULT_INVALID
+$oRows = json_decode($oDb->receipts[50]['rows'], true);
+$oRows[] = makeRow('r-del-office', '199', 'مكتب محذوف', 30, 10, 20, 0);
+$oDb->receipts[50]['rows'] = json_encode($oRows, JSON_UNESCAPED_UNICODE);
+$delOfficePay = runTx($oDb, fn() => $oReceiptRepo->transitionRowDisbursementStatus(50, 'r-del-office', 'paid', 'u1', $oTreasuryRepo, $oLedgerRepo, $oOfficeRepo));
+guardAssert($delOfficePay['code'] === ReceiptRepository::RESULT_INVALID, 'Scenario 41c: soft-deleted office cannot receive new row disbursement');
+$passed += 1;
+
 echo "PASS: {$passed} scenario groups verified\n";

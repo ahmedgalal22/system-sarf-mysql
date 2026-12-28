@@ -29,22 +29,168 @@ import json, re, sqlite3, sys
 data = json.loads(sys.stdin.read())
 repo = data['repo']
 
-def build_treasury_sql(method_name, from_date, to_date):
-    m = re.search(rf'function {method_name}\b.*?\n    \}}', repo, re.S)
+def strip_php_comments(src):
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c in ("'", '"'):
+            quote = c
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = src[i]
+                out.append(ch)
+                if ch == '\\' and i + 1 < n:
+                    out.append(src[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if ch == quote:
+                    break
+        elif c == '/' and i + 1 < n and src[i + 1] == '/':
+            i += 2
+            while i < n and src[i] != '\n':
+                i += 1
+        elif c == '#' and not (i + 1 < n and src[i + 1] == '['):
+            i += 1
+            while i < n and src[i] != '\n':
+                i += 1
+        elif c == '/' and i + 1 < n and src[i + 1] == '*':
+            end = src.find('*/', i + 2)
+            assert end != -1, 'Unterminated block comment in PHP source'
+            out.append(' ')
+            i = end + 2
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out)
+
+def extract_method_body(clean_src, method_name):
+    m = re.search(rf'\bfunction\s+{re.escape(method_name)}\s*\([^)]*\)\s*(?::\s*[\w|?]+)?\s*\{{', clean_src)
     assert m, f'method {method_name} not found'
-    block = m.group(0).split('$clauses = [', 1)[1].split('];', 1)[0]
-    sql_clauses = [a or b for a, b in re.findall(r"'([^']+)'|\"([^\"]+)\"", block)]
-    # Mirror applyDateBounds() extracted verbatim from DashboardStatsRepository.php
-    bt = chr(96)
-    assert f"({bt}date{bt} IS NULL OR {bt}date{bt} <= :to_date)" in repo, 'NULL date rule missing from applyDateBounds'
+    start = m.end()
+    depth = 1
+    i = start
+    n = len(clean_src)
+    while i < n and depth > 0:
+        ch = clean_src[i]
+        if ch in ("'", '"'):
+            q = ch
+            i += 1
+            while i < n:
+                if clean_src[i] == '\\' and i + 1 < n:
+                    i += 2
+                    continue
+                if clean_src[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+        i += 1
+    assert depth == 0, f'unbalanced braces in method {method_name}'
+    return clean_src[start:i - 1]
+
+def parse_php_string_array(array_src, label):
+    items = []
+    i = 0
+    n = len(array_src)
+    while i < n:
+        while i < n and array_src[i] in ' \t\r\n,':
+            i += 1
+        if i >= n:
+            break
+        q = array_src[i]
+        assert q in ("'", '"'), f'unexpected non-string token in {label} near: {array_src[i:i+20]!r}'
+        i += 1
+        buf = []
+        closed = False
+        while i < n:
+            ch = array_src[i]
+            if ch == '\\' and i + 1 < n:
+                nxt = array_src[i + 1]
+                buf.append(nxt if nxt in (q, '\\') else ch + nxt)
+                i += 2
+                continue
+            if ch == q:
+                closed = True
+                i += 1
+                break
+            buf.append(ch)
+            i += 1
+        assert closed, f'unterminated string literal in {label}'
+        items.append(''.join(buf))
+    return items
+
+clean_repo = strip_php_comments(repo)
+
+# Verify applyDateBounds() body and extract its exact SQL predicates
+bt = chr(96)
+date_bounds_body = extract_method_body(clean_repo, 'applyDateBounds')
+assert f"'{bt}date{bt} >= :from_date'" in date_bounds_body, 'applyDateBounds missing from_date clause'
+assert f"'{bt}date{bt} <= :to_date'" in date_bounds_body, 'applyDateBounds missing to_date clause'
+assert f"'({bt}date{bt} IS NULL OR {bt}date{bt} <= :to_date)'" in date_bounds_body, 'applyDateBounds missing to_date-only NULL date clause'
+assert "$params[':from_date'] = $fromDate;" in date_bounds_body, 'applyDateBounds missing :from_date binding'
+assert "$params[':to_date'] = $toDate;" in date_bounds_body, 'applyDateBounds missing :to_date binding'
+
+# Verify fetchAggregateCents() binds parameters via bindValue and executes prepared SQL
+fetch_body = extract_method_body(clean_repo, 'fetchAggregateCents')
+assert '$this->db->prepare($sql)' in fetch_body, 'fetchAggregateCents must prepare SQL'
+assert '$stmt->bindValue($key, $value, PDO::PARAM_STR)' in fetch_body, 'fetchAggregateCents must bind parameters as strings'
+assert '$stmt->execute()' in fetch_body, 'fetchAggregateCents must execute prepared statement'
+
+EXPECTED_CLAUSE_COUNTS = {
+    'getCardPayoutsCents': 4,
+    'getOfficeCollectionsCents': 7,
+    'getExpensesAndSalariesCents': 4,
+}
+
+def build_treasury_sql(method_name, from_date, to_date):
+    body = extract_method_body(clean_repo, method_name)
+    m_clauses = re.search(r'\$clauses\s*=\s*\[(.*?)\];', body, re.S)
+    assert m_clauses, f'{method_name} missing $clauses array'
+    sql_clauses = parse_php_string_array(m_clauses.group(1), f'{method_name}.$clauses')
+    expected_count = EXPECTED_CLAUSE_COUNTS[method_name]
+    assert len(sql_clauses) == expected_count, (
+        f'{method_name} expected {expected_count} clauses, extracted {len(sql_clauses)}: {sql_clauses}'
+    )
+    assert 'username = :u' in sql_clauses, f'{method_name} missing username = :u predicate'
+    assert re.search(r"\$params\s*=\s*\[\s*':u'\s*=>\s*\$username\s*\]\s*;", body), (
+        f'{method_name} must bind :u => $username'
+    )
+    assert re.search(r'self::applyDateBounds\(\s*\$clauses\s*,\s*\$params\s*,\s*\$fromDate\s*,\s*\$toDate\s*\)\s*;', body), (
+        f'{method_name} must call self::applyDateBounds($clauses, $params, $fromDate, $toDate)'
+    )
+    assert re.search(r'return\s+\$this->fetchAggregateCents\(\s*\$sql\s*,\s*\$params\s*\)\s*;', body), (
+        f'{method_name} must execute via fetchAggregateCents($sql, $params)'
+    )
+    m_sql = re.search(r'\$sql\s*=\s*(.*?);', body, re.S)
+    assert m_sql, f'{method_name} missing $sql assignment'
+    sql_expr = m_sql.group(1)
+    assert 'SELECT CAST(COALESCE(SUM(amount), 0) AS SIGNED) AS total_cents' in sql_expr, (
+        f'{method_name} missing expected SUM(amount) SELECT expression'
+    )
+    assert ' FROM treasury' in sql_expr, f'{method_name} must query FROM treasury'
+    assert "implode(' AND ', $clauses)" in sql_expr, f'{method_name} must join $clauses with AND'
+    assert not re.search(r'\bvehicle_ledger\b|\bJOIN\b', sql_expr, re.I), (
+        f'{method_name} must query treasury only without joins'
+    )
+
     if from_date is not None:
         sql_clauses.append('"date" >= :from_date')
     if to_date is not None:
         sql_clauses.append('"date" <= :to_date' if from_date is not None else '("date" IS NULL OR "date" <= :to_date)')
-    return 'SELECT CAST(COALESCE(SUM(amount), 0) AS INTEGER) AS total_cents FROM treasury WHERE ' + ' AND '.join(sql_clauses)
+    select_prefix = 'SELECT CAST(COALESCE(SUM(amount), 0) AS SIGNED) AS total_cents'.replace('AS SIGNED', 'AS INTEGER')
+    return f'{select_prefix} FROM treasury WHERE ' + ' AND '.join(sql_clauses)
 
 def build_pending_sql():
-    m = re.search(r'function getPendingAmountsCents\b.*?\$sql = "(.*?)";', repo, re.S)
+    body = extract_method_body(clean_repo, 'getPendingAmountsCents')
+    m = re.search(r'\$sql\s*=\s*"(.*?)";', body, re.S)
     assert m, 'pending SQL not found'
     return m.group(1).replace('AS SIGNED', 'AS INTEGER').replace('AS CHAR', 'AS TEXT')
 
@@ -56,6 +202,7 @@ CREATE TABLE treasury (
   type TEXT NOT NULL,
   effect TEXT,
   reference_type TEXT,
+  reference_id TEXT,
   client_id TEXT,
   client_type TEXT,
   amount INTEGER NOT NULL DEFAULT 0,
@@ -77,6 +224,9 @@ CREATE TABLE vehicle_ledger (
   client_id TEXT,
   client_type TEXT,
   type TEXT NOT NULL,
+  effect TEXT,
+  reference_type TEXT,
+  reference_id TEXT,
   amount INTEGER NOT NULL DEFAULT 0,
   date TEXT,
   is_reversed INTEGER NOT NULL DEFAULT 0,
@@ -85,8 +235,8 @@ CREATE TABLE vehicle_ledger (
 
 for r in data['treasury']:
     con.execute(
-        'INSERT INTO treasury (username, type, effect, reference_type, client_id, client_type, amount, date, is_reversed, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
-        (r['username'], r['type'], r.get('effect'), r.get('reference_type'), r.get('client_id'), r.get('client_type'), r['amount'], r.get('date'), r.get('is_reversed', 0), r.get('deleted_at'))
+        'INSERT INTO treasury (username, type, effect, reference_type, reference_id, client_id, client_type, amount, date, is_reversed, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+        (r['username'], r['type'], r.get('effect'), r.get('reference_type'), r.get('reference_id'), r.get('client_id'), r.get('client_type'), r['amount'], r.get('date'), r.get('is_reversed', 0), r.get('deleted_at'))
     )
 for o in data['owners']:
     con.execute(
@@ -95,8 +245,8 @@ for o in data['owners']:
     )
 for l in data['ledger']:
     con.execute(
-        'INSERT INTO vehicle_ledger (username, client_id, client_type, type, amount, date, is_reversed, deleted_at) VALUES (?,?,?,?,?,?,?,?)',
-        (l['username'], l.get('client_id'), l.get('client_type'), l['type'], l['amount'], l.get('date'), l.get('is_reversed', 0), l.get('deleted_at'))
+        'INSERT INTO vehicle_ledger (username, client_id, client_type, type, effect, reference_type, reference_id, amount, date, is_reversed, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+        (l['username'], l.get('client_id'), l.get('client_type'), l['type'], l.get('effect'), l.get('reference_type'), l.get('reference_id'), l['amount'], l.get('date'), l.get('is_reversed', 0), l.get('deleted_at'))
     )
 
 results = {}
@@ -362,4 +512,90 @@ test('Whitespace & special-character owner name parity edges (documents SQLite/M
   // Production DB check confirmed zero rows with non-0x20 whitespace-only names.
   assert.equal(referencePendingAmounts('u1', owners, ledger), 1000);
   assert.equal(res.ws.pending_amounts_cents, 4000);
+});
+
+test('Office collections SQL edge cases: reversals, re-disbursements, paired ledger isolation, and unrelated exclusions', () => {
+  const treasury = [
+    // Multiple offices, including a historical row whose client_id references a later-deleted office (99)
+    // (getOfficeCollectionsCents aggregates active treasury rows without joining offices)
+    { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-1:r1', client_id: '10', client_type: 'office', amount: 865000, date: '2026-12-01' },
+    { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-1:r2', client_id: '11', client_type: 'office', amount: 332500, date: '2026-12-15' },
+    { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-2:r1', client_id: '99', client_type: 'office', amount: 100000, date: '2026-12-18' },
+
+    // Same-period reversal + re-disbursement with identical reference_id: counts active row once (250000)
+    { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-4:r1', client_id: '10', client_type: 'office', amount: 250000, date: '2026-12-06', is_reversed: 1 },
+    { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-4:r1', client_id: '10', client_type: 'office', amount: 250000, date: '2026-12-20', is_reversed: 0 },
+
+    // Cross-period reversal (Dec) + re-disbursement (Jan): Dec excludes, Jan includes
+    { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-5:r1', client_id: '11', client_type: 'office', amount: 400000, date: '2026-12-10', is_reversed: 1 },
+    { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-5:r1', client_id: '11', client_type: 'office', amount: 400000, date: '2027-01-03', is_reversed: 0 },
+
+    // Payment-status-only & unrelated office/treasury movements: all excluded
+    { username: 'u1', type: 'withdraw', effect: 'receipt_payout', reference_type: 'receipt_payment_status', reference_id: 'rec-6', client_id: '1', client_type: 'owner', amount: 430000, date: '2026-12-12' },
+    { username: 'u1', type: 'deposit', effect: 'receipt_payout', reference_type: 'receipt_payment_status', reference_id: 'rec-6', client_id: '10', client_type: 'office', amount: 430000, date: '2026-12-12' },
+    { username: 'u1', type: 'deposit', effect: 'manual_deposit', reference_type: 'manual', reference_id: 'man-1', client_id: '10', client_type: 'office', amount: 999900, date: '2026-12-12' },
+    { username: 'u1', type: 'OFFICE_WITHDRAW_AUTO', effect: 'office_deduction', reference_type: 'receipt_auto_deduction', reference_id: 'rec-6:r1', client_id: '10', client_type: 'office', amount: 440000, date: '2026-12-12' },
+    { username: 'u1', type: 'withdraw', effect: 'expense', reference_type: 'expense', reference_id: 'exp-1', client_id: null, client_type: null, amount: 50000, date: '2026-12-12' },
+    { username: 'u1', type: 'withdraw', effect: 'salary', reference_type: 'salary', reference_id: 'sal-1', client_id: null, client_type: null, amount: 80000, date: '2026-12-12' },
+    { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-7:r1', client_id: '10', client_type: 'office', amount: 777700, date: '2026-12-12', deleted_at: '2026-12-13 00:00:00' },
+  ];
+
+  // Paired vehicle_ledger rows must never be double-counted by getOfficeCollectionsCents()
+  const ledger = [
+    { username: 'u1', client_id: '10', client_type: 'office', type: 'OFFICE_DEPOSIT', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-1:r1', amount: 865000, date: '2026-12-01' },
+    { username: 'u1', client_id: '11', client_type: 'office', type: 'OFFICE_DEPOSIT', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-1:r2', amount: 332500, date: '2026-12-15' },
+    { username: 'u1', client_id: '10', client_type: 'office', type: 'OFFICE_DEPOSIT', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-4:r1', amount: 250000, date: '2026-12-20' },
+  ];
+
+  const res = runSqliteHarness({
+    treasury,
+    owners: [],
+    ledger,
+    cases: [
+      { name: 'dec', username: 'u1', from_date: '2026-12-01', to_date: '2026-12-31' },
+      { name: 'jan', username: 'u1', from_date: '2027-01-01', to_date: '2027-01-31' },
+      { name: 'all', username: 'u1' },
+    ],
+  });
+
+  // Dec = 865000 + 332500 + 100000 + 250000 = 1547500 (paired ledger & all exclusions ignored)
+  assert.equal(res.dec.office_collections_cents, 1547500);
+  // Jan = 400000 (cross-period re-disbursement)
+  assert.equal(res.jan.office_collections_cents, 400000);
+  // All = Dec + Jan = 1947500
+  assert.equal(res.all.office_collections_cents, 1947500);
+});
+
+test('Office collections isolated reversed-only fixture returns exactly zero', () => {
+  const res = runSqliteHarness({
+    treasury: [
+      { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-rev-only:r1', client_id: '10', client_type: 'office', amount: 250000, date: '2026-12-05', is_reversed: 1 },
+    ],
+    owners: [],
+    ledger: [],
+    cases: [
+      { name: 'bounded', username: 'u1', from_date: '2026-12-01', to_date: '2026-12-31' },
+      { name: 'unbounded', username: 'u1' },
+    ],
+  });
+
+  assert.equal(res.bounded.office_collections_cents, 0);
+  assert.equal(res.unbounded.office_collections_cents, 0);
+});
+
+test('Office collections read-time boundary: SQL sums active treasury rows without deduplicating reference_id', () => {
+  // Read-time SQL intentionally aggregates matching active treasury rows without joining
+  // offices or deduplicating reference_id; single-active-pair enforcement lives at write time
+  // in ReceiptRepository::validateRowDisbursementPair() (tested in PHP runtime suite
+  // karta/tests_v2/test_receipt_row_disbursement_edit_guard_v2.php).
+  const dupRes = runSqliteHarness({
+    treasury: [
+      { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-dup:r1', client_id: '10', client_type: 'office', amount: 260000, date: '2026-12-10' },
+      { username: 'u1', type: 'deposit', effect: 'row_disbursement', reference_type: 'receipt_row_disbursement', reference_id: 'rec-dup:r1', client_id: '10', client_type: 'office', amount: 260000, date: '2026-12-10' },
+    ],
+    owners: [],
+    ledger: [],
+    cases: [{ name: 'dup', username: 'u1', from_date: '2026-12-01', to_date: '2026-12-31' }],
+  });
+  assert.equal(dupRes.dup.office_collections_cents, 520000);
 });

@@ -1,11 +1,12 @@
 <?php
 /**
- * Standalone synthetic-PDO unit tests for DashboardStatsRepository (Phase 1).
+ * Standalone PHP mock-PDO contract tests for DashboardStatsRepository (Phase 1).
  *
- * Scope: tests DashboardStatsRepository::parseDateBounds(), getSummary(), the 4 aggregate
- * methods, and fetchAggregateCents() failure handling using a synthetic PDO double.
- * It does NOT execute real MySQL/MariaDB SQL or invoke the HTTP endpoint
- * GET /api/stats/dashboard-summary.php directly (verify both in local XAMPP).
+ * IMPORTANT: SyntheticDashPDO is a PHP mock-PDO contract double — it validates the SQL
+ * strings emitted by DashboardStatsRepository and evaluates fixtures in PHP. It is NOT
+ * real MySQL/MariaDB SQL execution and does NOT prove MariaDB collation, strict modes,
+ * BIGINT overflow, TRIM Unicode behavior, EXPLAIN plans, or the HTTP endpoint
+ * GET /api/stats/dashboard-summary.php (verify all of those in local XAMPP/MariaDB).
  *
  * Run with: php karta/tests_v2/test_dashboard_stats_v2.php
  */
@@ -82,11 +83,73 @@ final class SyntheticDashPDO extends PDO {
     }
 
     private function evalTreasury(string $sql, array $params): int {
+        $norm = preg_replace('/\s+/', ' ', trim($sql)) ?? trim($sql);
+
+        // Fail loudly if any required production SELECT/FROM/filter/date clause is missing
+        dsAssert(
+            str_contains($norm, 'SELECT CAST(COALESCE(SUM(amount), 0) AS SIGNED) AS total_cents'),
+            'Treasury aggregate SQL must select SUM(amount) as SIGNED total_cents: ' . $norm
+        );
+        dsAssert(str_contains($norm, 'FROM treasury'), 'Treasury aggregate SQL must query FROM treasury: ' . $norm);
+        dsAssert(
+            !preg_match('/\bvehicle_ledger\b|\bJOIN\b/i', $norm),
+            'Treasury aggregate SQL must not reference vehicle_ledger or JOINs: ' . $norm
+        );
+        dsAssert(array_key_exists(':u', $params), 'Treasury aggregate query must bind :u');
+        foreach (['username = :u', 'deleted_at IS NULL', 'is_reversed = 0'] as $requiredClause) {
+            dsAssert(
+                str_contains($norm, $requiredClause),
+                "Treasury aggregate SQL missing required clause [{$requiredClause}]: {$norm}"
+            );
+        }
+
+        $hasFromParam = array_key_exists(':from_date', $params);
+        $hasToParam = array_key_exists(':to_date', $params);
+        if ($hasFromParam) {
+            dsAssert(str_contains($norm, '`date` >= :from_date'), 'Missing `date` >= :from_date clause: ' . $norm);
+        } else {
+            dsAssert(!str_contains($norm, ':from_date'), 'Unexpected :from_date clause without bound parameter: ' . $norm);
+        }
+        $toAllowsNull = false;
+        if ($hasToParam) {
+            if ($hasFromParam) {
+                dsAssert(
+                    str_contains($norm, '`date` <= :to_date') && !str_contains($norm, '(`date` IS NULL OR `date` <= :to_date)'),
+                    'Both-bounds SQL must use strict `date` <= :to_date: ' . $norm
+                );
+            } else {
+                $toAllowsNull = str_contains($norm, '(`date` IS NULL OR `date` <= :to_date)');
+                dsAssert($toAllowsNull, 'to_date-only SQL must include (`date` IS NULL OR `date` <= :to_date): ' . $norm);
+            }
+        } else {
+            dsAssert(!str_contains($norm, ':to_date'), 'Unexpected :to_date clause without bound parameter: ' . $norm);
+        }
+
         $sum = 0;
-        $u = (string) ($params[':u'] ?? '');
+        $u = (string) $params[':u'];
         $from = $params[':from_date'] ?? null;
         $to = $params[':to_date'] ?? null;
-        $toAllowsNull = str_contains($sql, '(`date` IS NULL OR `date` <= :to_date)');
+
+        if (str_contains($norm, "effect IN ('salfa', 'receipt_payout')")) {
+            $mode = 'card_payouts';
+        } elseif (str_contains($norm, "reference_type = 'receipt_row_disbursement'")) {
+            foreach ([
+                "reference_type = 'receipt_row_disbursement'",
+                "effect = 'row_disbursement'",
+                "`type` = 'deposit'",
+                "client_type = 'office'",
+            ] as $officeClause) {
+                dsAssert(
+                    str_contains($norm, $officeClause),
+                    "Office collections SQL missing required clause [{$officeClause}]: {$norm}"
+                );
+            }
+            $mode = 'office_collections';
+        } elseif (str_contains($norm, "effect IN ('expense', 'salary')")) {
+            $mode = 'expenses_and_salaries';
+        } else {
+            throw new RuntimeException('Unrecognized treasury aggregate query: ' . $norm);
+        }
 
         foreach ($this->treasury as $r) {
             if (($r['username'] ?? '') !== $u) continue;
@@ -103,17 +166,15 @@ final class SyntheticDashPDO extends PDO {
                 }
             }
 
-            if (str_contains($sql, "effect IN ('salfa', 'receipt_payout')")) {
+            if ($mode === 'card_payouts') {
                 if (!in_array($r['effect'] ?? '', ['salfa', 'receipt_payout'], true)) continue;
-            } elseif (str_contains($sql, "reference_type = 'receipt_row_disbursement'")) {
+            } elseif ($mode === 'office_collections') {
                 if (($r['reference_type'] ?? '') !== 'receipt_row_disbursement') continue;
                 if (($r['effect'] ?? '') !== 'row_disbursement') continue;
                 if (($r['type'] ?? '') !== 'deposit') continue;
                 if (($r['client_type'] ?? '') !== 'office') continue;
-            } elseif (str_contains($sql, "effect IN ('expense', 'salary')")) {
+            } elseif ($mode === 'expenses_and_salaries') {
                 if (!in_array($r['effect'] ?? '', ['expense', 'salary'], true)) continue;
-            } else {
-                throw new RuntimeException('Unrecognized treasury aggregate query: ' . $sql);
             }
 
             $sum += (int) ($r['amount'] ?? 0);
@@ -293,5 +354,49 @@ foreach ([[], [['wrong_col' => 10]], [['total_cents' => null]]] as $malformed) {
     }
     dsAssert($threw, 'Malformed aggregate row must throw RuntimeException');
 }
+
+// Office collections edge cases against DashboardStatsRepository::getOfficeCollectionsCents()
+$edgePdo = new SyntheticDashPDO();
+$edgePdo->treasury = [
+    // Multiple offices, including historical row referencing a later-deleted office (99)
+    ['username' => 'u1', 'type' => 'deposit',  'effect' => 'row_disbursement', 'reference_type' => 'receipt_row_disbursement', 'reference_id' => 'rec-1:r1', 'client_id' => '10', 'client_type' => 'office', 'amount' => 865000, 'date' => '2026-12-01', 'is_reversed' => 0, 'deleted_at' => null],
+    ['username' => 'u1', 'type' => 'deposit',  'effect' => 'row_disbursement', 'reference_type' => 'receipt_row_disbursement', 'reference_id' => 'rec-1:r2', 'client_id' => '11', 'client_type' => 'office', 'amount' => 332500, 'date' => '2026-12-15', 'is_reversed' => 0, 'deleted_at' => null],
+    ['username' => 'u1', 'type' => 'deposit',  'effect' => 'row_disbursement', 'reference_type' => 'receipt_row_disbursement', 'reference_id' => 'rec-2:r1', 'client_id' => '99', 'client_type' => 'office', 'amount' => 100000, 'date' => '2026-12-18', 'is_reversed' => 0, 'deleted_at' => null],
+    // Same-period reversal + re-disbursement with identical reference_id -> counts active once
+    ['username' => 'u1', 'type' => 'deposit',  'effect' => 'row_disbursement', 'reference_type' => 'receipt_row_disbursement', 'reference_id' => 'rec-4:r1', 'client_id' => '10', 'client_type' => 'office', 'amount' => 250000, 'date' => '2026-12-06', 'is_reversed' => 1, 'deleted_at' => null],
+    ['username' => 'u1', 'type' => 'deposit',  'effect' => 'row_disbursement', 'reference_type' => 'receipt_row_disbursement', 'reference_id' => 'rec-4:r1', 'client_id' => '10', 'client_type' => 'office', 'amount' => 250000, 'date' => '2026-12-20', 'is_reversed' => 0, 'deleted_at' => null],
+    // Cross-period reversal (Dec) + re-disbursement (Jan)
+    ['username' => 'u1', 'type' => 'deposit',  'effect' => 'row_disbursement', 'reference_type' => 'receipt_row_disbursement', 'reference_id' => 'rec-5:r1', 'client_id' => '11', 'client_type' => 'office', 'amount' => 400000, 'date' => '2026-12-10', 'is_reversed' => 1, 'deleted_at' => null],
+    ['username' => 'u1', 'type' => 'deposit',  'effect' => 'row_disbursement', 'reference_type' => 'receipt_row_disbursement', 'reference_id' => 'rec-5:r1', 'client_id' => '11', 'client_type' => 'office', 'amount' => 400000, 'date' => '2027-01-03', 'is_reversed' => 0, 'deleted_at' => null],
+    // Payment-status-only & unrelated movements -> excluded
+    ['username' => 'u1', 'type' => 'withdraw', 'effect' => 'receipt_payout',   'reference_type' => 'receipt_payment_status',   'reference_id' => 'rec-6',    'client_id' => '1',  'client_type' => 'owner',  'amount' => 430000, 'date' => '2026-12-12', 'is_reversed' => 0, 'deleted_at' => null],
+    ['username' => 'u1', 'type' => 'deposit',  'effect' => 'receipt_payout',   'reference_type' => 'receipt_payment_status',   'reference_id' => 'rec-6',    'client_id' => '10', 'client_type' => 'office', 'amount' => 430000, 'date' => '2026-12-12', 'is_reversed' => 0, 'deleted_at' => null],
+    ['username' => 'u1', 'type' => 'deposit',  'effect' => 'manual_deposit',   'reference_type' => 'manual',                   'reference_id' => 'man-1',    'client_id' => '10', 'client_type' => 'office', 'amount' => 999900, 'date' => '2026-12-12', 'is_reversed' => 0, 'deleted_at' => null],
+    ['username' => 'u1', 'type' => 'OFFICE_WITHDRAW_AUTO', 'effect' => 'office_deduction', 'reference_type' => 'receipt_auto_deduction', 'reference_id' => 'rec-6:r1', 'client_id' => '10', 'client_type' => 'office', 'amount' => 440000, 'date' => '2026-12-12', 'is_reversed' => 0, 'deleted_at' => null],
+    ['username' => 'u1', 'type' => 'withdraw', 'effect' => 'expense',          'reference_type' => 'expense',                  'reference_id' => 'exp-1',    'client_id' => null, 'client_type' => null,     'amount' => 50000,  'date' => '2026-12-12', 'is_reversed' => 0, 'deleted_at' => null],
+    ['username' => 'u1', 'type' => 'withdraw', 'effect' => 'salary',           'reference_type' => 'salary',                   'reference_id' => 'sal-1',    'client_id' => null, 'client_type' => null,     'amount' => 80000,  'date' => '2026-12-12', 'is_reversed' => 0, 'deleted_at' => null],
+    ['username' => 'u1', 'type' => 'deposit',  'effect' => 'row_disbursement', 'reference_type' => 'receipt_row_disbursement', 'reference_id' => 'rec-7:r1', 'client_id' => '10', 'client_type' => 'office', 'amount' => 777700, 'date' => '2026-12-12', 'is_reversed' => 0, 'deleted_at' => '2026-12-13 00:00:00'],
+];
+// Paired vehicle_ledger rows must never be queried or double-counted
+$edgePdo->ledger = [
+    ['username' => 'u1', 'client_id' => '10', 'client_type' => 'office', 'type' => 'OFFICE_DEPOSIT', 'effect' => 'row_disbursement', 'reference_type' => 'receipt_row_disbursement', 'reference_id' => 'rec-1:r1', 'amount' => 865000, 'is_reversed' => 0, 'deleted_at' => null],
+];
+$edgeRepo = new DashboardStatsRepository($edgePdo);
+dsAssert($edgeRepo->getOfficeCollectionsCents('u1', '2026-12-01', '2026-12-31') === 1547500, 'Dec office collections = 865000 + 332500 + 100000 + 250000');
+dsAssert($edgeRepo->getOfficeCollectionsCents('u1', '2027-01-01', '2027-01-31') === 400000, 'Jan office collections includes cross-period re-disbursement');
+dsAssert($edgeRepo->getOfficeCollectionsCents('u1', null, null) === 1947500, 'Unbounded office collections equals Dec + Jan');
+dsAssert(count($edgePdo->queries) === 3, 'Office collections edge suite must run exactly 3 treasury queries');
+foreach ($edgePdo->queries as $q) {
+    dsAssert(str_contains($q['sql'], 'FROM treasury') && !str_contains($q['sql'], 'vehicle_ledger'), 'Office collections must query treasury only');
+}
+
+// Isolated reversed-only fixture must return exactly zero (bounded and unbounded)
+$revOnlyPdo = new SyntheticDashPDO();
+$revOnlyPdo->treasury = [
+    ['username' => 'u1', 'type' => 'deposit', 'effect' => 'row_disbursement', 'reference_type' => 'receipt_row_disbursement', 'reference_id' => 'rec-rev-only:r1', 'client_id' => '10', 'client_type' => 'office', 'amount' => 250000, 'date' => '2026-12-05', 'is_reversed' => 1, 'deleted_at' => null],
+];
+$revOnlyRepo = new DashboardStatsRepository($revOnlyPdo);
+dsAssert($revOnlyRepo->getOfficeCollectionsCents('u1', '2026-12-01', '2026-12-31') === 0, 'Isolated reversed-only office collection (bounded) must be 0');
+dsAssert($revOnlyRepo->getOfficeCollectionsCents('u1', null, null) === 0, 'Isolated reversed-only office collection (unbounded) must be 0');
 
 echo "PASS: test_dashboard_stats_v2.php\n";
