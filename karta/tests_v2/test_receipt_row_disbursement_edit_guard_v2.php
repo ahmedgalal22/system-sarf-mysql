@@ -1169,7 +1169,7 @@ $r3ExpectedCents = VehicleLedgerRepository::calculateRowNetAndSarfCents(
 )['total_cents'];
 
 // 40a. Exactly one active pair is accepted
-$pairOk = ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo);
+$pairOk = runTx($pDb, fn() => ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo));
 guardAssert($pairOk['valid'] === true && count($pairOk['treasury']) === 1 && count($pairOk['ledger']) === 1, 'Scenario 40a: single active pair is valid');
 
 // 40b. Reversed and soft-deleted rows alongside the active pair are ignored
@@ -1179,12 +1179,12 @@ $pDb->treasury[9001] = array_merge($origPairT, ['id' => 9001, 'is_reversed' => 1
 $pDb->treasury[9002] = array_merge($origPairT, ['id' => 9002, 'is_reversed' => 0, 'deleted_at' => '2026-12-21 12:01:00.000']);
 $pDb->ledger[9001]   = array_merge($origPairL, ['id' => 9001, 'is_reversed' => 1, 'deleted_at' => null]);
 $pDb->ledger[9002]   = array_merge($origPairL, ['id' => 9002, 'is_reversed' => 0, 'deleted_at' => '2026-12-21 12:01:00.000']);
-$pairWithHist = ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo);
+$pairWithHist = runTx($pDb, fn() => ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo));
 guardAssert($pairWithHist['valid'] === true, 'Scenario 40b: reversed and soft-deleted rows are excluded from active pair validation');
 
 // 40c. Duplicate (>1) active treasury rows rejected directly and via transitionRowDisbursementStatus
 $pDb->treasury[9003] = array_merge($origPairT, ['id' => 9003, 'is_reversed' => 0, 'deleted_at' => null]);
-$dupTreasuryCheck = ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo);
+$dupTreasuryCheck = runTx($pDb, fn() => ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo));
 guardAssert($dupTreasuryCheck['valid'] === false, 'Scenario 40c: duplicate active treasury rows must fail validation');
 $dupTransition = runTx($pDb, fn() => $pReceiptRepo->transitionRowDisbursementStatus(50, 'r3', 'paid', 'u1', $pTreasuryRepo, $pLedgerRepo, $pOfficeRepo));
 guardAssert($dupTransition['code'] === ReceiptRepository::RESULT_INCONSISTENT_LEDGER, 'Scenario 40c: duplicate active treasury rows return RESULT_INCONSISTENT_LEDGER');
@@ -1192,7 +1192,7 @@ unset($pDb->treasury[9003]);
 
 // 40d. Duplicate (>1) active vehicle_ledger rows rejected
 $pDb->ledger[9003] = array_merge($origPairL, ['id' => 9003, 'is_reversed' => 0, 'deleted_at' => null]);
-$dupLedgerCheck = ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo);
+$dupLedgerCheck = runTx($pDb, fn() => ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'paid', $r3ExpectedCents, '10', $pTreasuryRepo, $pLedgerRepo));
 guardAssert($dupLedgerCheck['valid'] === false, 'Scenario 40d: duplicate active vehicle_ledger rows must fail validation');
 unset($pDb->ledger[9003]);
 
@@ -1201,7 +1201,7 @@ $origTKey = array_key_first($pDb->treasury);
 $origLKey = array_key_first($pDb->ledger);
 $pDb->treasury[$origTKey]['is_reversed'] = 1;
 $pDb->ledger[$origLKey]['is_reversed'] = 1;
-$unpaidRevCheck = ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'unpaid', 0, '10', $pTreasuryRepo, $pLedgerRepo);
+$unpaidRevCheck = runTx($pDb, fn() => ReceiptRepository::validateRowDisbursementPair('u1', $r3RefId, 'unpaid', 0, '10', $pTreasuryRepo, $pLedgerRepo));
 guardAssert($unpaidRevCheck['valid'] === true && $unpaidRevCheck['treasury'] === [] && $unpaidRevCheck['ledger'] === [], 'Scenario 40e: reversed-only rows are valid for unpaid state');
 $passed += 1;
 
