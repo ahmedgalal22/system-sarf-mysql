@@ -196,10 +196,10 @@ if (isset($argv[1]) && $argv[1] === '--worker') {
                     $delta = ($t === 'deposit' ? 1 : -1) * (int) $amtDigits;
                     $validBalance = (string) ((int) $validBalance + $delta);
                 }
-                return [[
+                return [[[
                     'valid_balance_cents' => $validBalance,
                     'invalid_row_count'   => (string) $invalidCount,
-                ], 1];
+                ]], 1];
             }
 
             // 2. INSERT INTO main_capital_treasury
