@@ -54,6 +54,7 @@ function makeElement(id = '', tagName = 'DIV') {
       if (selector === '#dashboardPage' && (this.id === 'dashboardPage' || this._insideDashboard)) return elementsById.get('dashboardPage');
       if (selector === '#dashCapitalModal' && this.id === 'dashCapitalModal') return this;
       if (selector === '#btnDashModalSave' && this.id === 'btnDashModalSave') return this;
+      if (selector === '#btnDashModalClose' && this.id === 'btnDashModalClose') return this;
       if (selector === '#capitalHeader' && this.id === 'capitalHeader') return this;
       return null;
     },
@@ -94,6 +95,7 @@ function registerId(id) {
   'btnRangeAll',
   'btnApplyManualDate',
   'dashCapitalModal',
+  'dashModalTitle',
   'dashModalAmount',
   'dashModalDate',
   'dashModalNote',
@@ -274,7 +276,7 @@ function makeCapitalServer(rows, options = {}) {
   const calls = [];
   const handler = async (url, init = {}) => {
     const u = String(url);
-    calls.push({ url: u, method: init.method || 'GET', headers: init.headers || {} });
+    calls.push({ url: u, method: init.method || 'GET', headers: init.headers || {}, body: init.body || null });
 
     if (u.includes('/auth/login.php')) {
       return jsonResp({ success: true, data: { username: options.loginUser || 'alice' } });
@@ -301,6 +303,21 @@ function makeCapitalServer(rows, options = {}) {
       };
       rows.unshift(created);
       return jsonResp({ success: true, data: created }, 201);
+    }
+    if (u.includes('entities/capital/update.php')) {
+      if (options.updateGate) await options.updateGate;
+      if (options.failUpdate) {
+        return jsonResp({ success: false, message: 'فشل تعديل الحركة من الخادم' }, 500);
+      }
+      const body = init.body ? JSON.parse(init.body) : {};
+      const idx = rows.findIndex((r) => String(r.id) === String(body.id));
+      if (idx < 0) return jsonResp({ success: false, message: 'السجل غير موجود' }, 404);
+      const row = rows[idx];
+      if (Object.prototype.hasOwnProperty.call(body, 'amount')) row.amount = Number(body.amount);
+      if (Object.prototype.hasOwnProperty.call(body, 'date')) row.date = body.date;
+      if (Object.prototype.hasOwnProperty.call(body, 'description')) row.note = body.description;
+      else if (Object.prototype.hasOwnProperty.call(body, 'note')) row.note = body.note;
+      return jsonResp({ success: true, message: 'تم التعديل بنجاح', data: { ...row } });
     }
     if (u.includes('entities/capital/delete.php')) {
       if (options.failDelete) {
@@ -366,13 +383,15 @@ function makeCapitalServer(rows, options = {}) {
     summaryCalls: () => calls.filter((c) => c.url.includes('/stats/dashboard-summary.php')),
     ownerCalls: () => calls.filter((c) => c.url.includes('vehicleOwners') || c.url.includes('owners')),
     capitalListCalls: () => calls.filter((c) => c.url.includes('entities/capital/list.php')),
-    capitalWriteCalls: () => calls.filter((c) => c.url.includes('entities/capital/create.php') || c.url.includes('entities/capital/delete.php')),
+    capitalWriteCalls: () => calls.filter((c) => c.url.includes('entities/capital/create.php') || c.url.includes('entities/capital/delete.php') || c.url.includes('entities/capital/update.php')),
+    capitalUpdateCalls: () => calls.filter((c) => c.url.includes('entities/capital/update.php')),
     reset: () => { calls.length = 0; },
   };
 }
 
 function getRenderedRowIds(tbodyHtml) {
-  return [...tbodyHtml.matchAll(/data-id="([^"]+)"/g)].map((m) => m[1]);
+  // Exactly one delete button per row; edit buttons must not double-count rows.
+  return [...tbodyHtml.matchAll(/data-action="delete-capital" data-id="([^"]+)"/g)].map((m) => m[1]);
 }
 
 function getCardValues(html) {
@@ -1183,4 +1202,363 @@ test('27. Backend Capital hardening static contracts (create, list, delete, Main
   assert.ok(deleteSrc.includes('/\\A[1-9][0-9]*\\z/'), 'delete.php must strictly accept canonical positive digit strings');
   assert.ok(deleteSrc.includes('4294967295'), 'delete.php must enforce INT UNSIGNED upper bound');
   assert.ok(deleteSrc.includes('catch (Throwable'), 'delete.php must catch Throwable and return generic 500');
+
+  // update.php contracts
+  const updateSrc = fs.readFileSync('karta/api/entities/capital/update.php', 'utf8');
+  assert.ok(!updateSrc.includes('intval('), 'update.php must NOT use intval()');
+  assert.ok(updateSrc.includes("isMethod('PUT')"), 'update.php must require PUT');
+  assert.ok(updateSrc.includes("jsonMethodNotAllowed('PUT')"), 'update.php must reject non-PUT with 405');
+  assert.ok(updateSrc.includes('array_keys($body) === range(0, count($body) - 1)'), 'update.php must reject non-object JSON arrays');
+  assert.ok(updateSrc.includes('/\\A[1-9][0-9]*\\z/'), 'update.php must strictly accept canonical positive digit strings');
+  assert.ok(updateSrc.includes('4294967295'), 'update.php must enforce INT UNSIGNED upper bound');
+  assert.ok(updateSrc.includes("$existing['username'] !== $authUser['username']"), 'update.php must enforce strict ownership');
+  assert.ok(updateSrc.includes("bumpVersion(getDB(), 'main_capital')"), 'update.php must bump main_capital version');
+  assert.ok(updateSrc.includes('[CAPITAL UPDATE]'), 'update.php must log internal failures');
+  assert.ok(updateSrc.includes('catch (Throwable'), 'update.php must catch Throwable and return generic 500');
+
+  // MainCapitalRepository update contracts
+  assert.ok(repoSrc.includes('function validateUpdatePayload'), 'Must centralize strict update payload validation');
+  assert.ok(repoSrc.includes('function update('), 'Must provide update()');
+  const repoUpdateFn = repoSrc.match(/function update\(int \$id, string \$username, array \$data\)[\s\S]*?\n    \}\n/);
+  assert.ok(repoUpdateFn, 'update() must exist with the expected signature');
+  assert.ok(repoUpdateFn && !repoUpdateFn[0].includes('uuid'), 'update() must never write uuid');
+  assert.ok(repoUpdateFn && !/SET[^W]*\btype\s*=/.test(repoUpdateFn[0]), 'update() must never write type');
+  assert.ok(repoUpdateFn && repoUpdateFn[0].includes('updated_by'), 'update() must set updated_by');
+  assert.ok(repoUpdateFn && repoUpdateFn[0].includes('deleted_at IS NULL'), 'update() must only touch active rows');
+  assert.ok(repoUpdateFn && repoUpdateFn[0].includes('PARAM_INT'), 'update() must bind amount as integer');
+
+  // dashboard.js + repository service edit contracts
+  assert.ok(dashSrc.includes('data-action="edit-capital"'), 'Valid rows must expose the edit action');
+  assert.ok(dashSrc.includes('function _openCapitalEditModal'), 'Modal must open in edit mode');
+  assert.ok(dashSrc.includes('function _updateCapitalTransaction'), 'Must provide the edit storage helper');
+  assert.ok(dashSrc.includes('_formatCapitalCentsForInput'), 'Must format prefilled amounts without floats');
+  const dashRepoSrc = fs.readFileSync('karta/services/dashboardRepository.js', 'utf8');
+  assert.ok(dashRepoSrc.includes('updateTransaction'), 'DashboardRepository must expose updateTransaction');
+  assert.ok(dashRepoSrc.includes("DBProvider.update('mainCapitalTreasury'"), 'updateTransaction must route via DBProvider.update');
+});
+
+async function flushCapitalTicks() {
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+}
+
+test('28. Edit button visibility (valid only) and exact modal prefill including MAX_SAFE and dateless rows', async () => {
+  const rows = [
+    { id: 501, uuid: 'uuid-501', type: 'deposit', amount: 9007199254740991, note: 'أقصى مبلغ آمن', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:03.000', deleted_at: null },
+    { id: 502, uuid: 'uuid-502', type: 'withdraw', amount: 1050, note: 'سحب عادي', date: '2026-12-18', created_by: 'alice', created_at: '2026-12-19 10:00:02.000', deleted_at: null },
+    { id: 503, uuid: 'uuid-503', type: 'deposit', amount: 1, note: 'أقل مبلغ بلا تاريخ', date: null, created_by: 'alice', created_at: '2026-12-19 10:00:01.000', deleted_at: null },
+    { id: 504, uuid: 'uuid-504', type: 'Deposit', amount: 500, note: 'قديم غير صالح', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000', deleted_at: null },
+  ];
+  makeCapitalServer(rows, { loginUser: 'alice-edit28' });
+  await AuthModule.login('alice-edit28', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+  const tbody = () => elementsById.get('capitalTableBody').innerHTML;
+  assert.ok(tbody().includes('data-action="edit-capital" data-id="501"'), 'Valid deposit row must expose Edit');
+  assert.ok(tbody().includes('data-action="edit-capital" data-id="502"'), 'Valid withdraw row must expose Edit');
+  assert.ok(tbody().includes('data-action="edit-capital" data-id="503"'), 'Dateless but otherwise valid row must expose Edit');
+  assert.ok(!tbody().includes('data-action="edit-capital" data-id="504"'), 'Invalid row must NOT expose Edit');
+  assert.ok(tbody().includes('data-action="delete-capital" data-id="504"'), 'Invalid row must remain delete-only');
+
+  const amtEl = elementsById.get('dashModalAmount');
+  const dateEl = elementsById.get('dashModalDate');
+  const noteEl = elementsById.get('dashModalNote');
+  const titleEl = document.getElementById('dashModalTitle');
+  const modalEl = elementsById.get('dashCapitalModal');
+
+  await dispatchDocClick('', { action: 'edit-capital', id: '501' });
+  assert.equal(amtEl.value, '90071992547409.91', 'MAX_SAFE_INTEGER cents must prefill exactly without float conversion');
+  assert.equal(dateEl.value, '2026-12-19');
+  assert.equal(noteEl.value, 'أقصى مبلغ آمن');
+  assert.ok(titleEl.textContent.includes('تعديل'), 'Edit modal title must indicate editing');
+  assert.equal(elementsById.get('btnDashModalSave').textContent, 'حفظ التعديل');
+  assert.equal(modalEl.classList.contains('hidden'), false, 'Edit must open the modal');
+
+  await dispatchDocClick('', { action: 'edit-capital', id: '502' });
+  assert.equal(amtEl.value, '10.50');
+  assert.equal(dateEl.value, '2026-12-18');
+  assert.equal(noteEl.value, 'سحب عادي');
+  assert.ok(titleEl.textContent.includes('سحب'), 'Edit title must reflect the locked withdraw type');
+
+  await dispatchDocClick('', { action: 'edit-capital', id: '503' });
+  assert.equal(amtEl.value, '0.01');
+  assert.equal(dateEl.value, '', 'Dateless row must prefill an empty date');
+  assert.equal(noteEl.value, 'أقل مبلغ بلا تاريخ');
+});
+
+test('29. Edit success: single PUT with exact body (no type/uuid/username), modal closes, balance refreshes, cleared description saves empty', async () => {
+  const rows = [
+    { id: 1, uuid: 'uuid-1', type: 'deposit', amount: 10000, note: 'حركة أولى', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:02.000', deleted_at: null },
+    { id: 2, uuid: 'uuid-2', type: 'withdraw', amount: 2500, note: 'حركة ثانية', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:01.000', deleted_at: null },
+  ];
+  const server = makeCapitalServer(rows, { loginUser: 'alice-edit29' });
+  await AuthModule.login('alice-edit29', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+
+  await dispatchDocClick('', { action: 'edit-capital', id: '1' });
+  elementsById.get('dashModalAmount').value = '200.00';
+  elementsById.get('dashModalDate').value = '2026-12-17';
+  elementsById.get('dashModalNote').value = '';
+  server.reset();
+  await dispatchDocClick('btnDashModalSave');
+  await flushCapitalTicks();
+
+  assert.equal(server.capitalUpdateCalls().length, 1, 'Edit must send exactly one PUT update');
+  assert.equal(server.capitalUpdateCalls()[0].method, 'PUT');
+  const body = JSON.parse(server.capitalUpdateCalls()[0].body);
+  assert.equal(body.id, 1);
+  assert.equal(body.amount, 20000);
+  assert.equal(body.date, '2026-12-17');
+  assert.equal(body.description, '', 'Cleared description must be sent as empty string, not a default label');
+  assert.ok(!('type' in body), 'Edit patch must never include movement type');
+  assert.ok(!('uuid' in body), 'Edit patch must never include uuid');
+  assert.ok(!('username' in body), 'Edit patch must never include username');
+
+  const edited = rows.find((r) => r.id === 1);
+  assert.equal(edited.amount, 20000);
+  assert.equal(edited.note, '');
+  assert.equal(edited.date, '2026-12-17');
+  assert.equal(edited.type, 'deposit', 'Movement type must remain unchanged');
+  assert.equal(edited.uuid, 'uuid-1', 'UUID must remain unchanged');
+
+  assert.equal(elementsById.get('dashCapitalModal').classList.contains('hidden'), true, 'Successful edit must close the modal');
+  assert.ok(server.capitalListCalls().length >= 1, 'Successful edit must refresh the capital table');
+  const refreshUrl = new URL(server.capitalListCalls().at(-1).url, 'http://localhost');
+  assert.equal(refreshUrl.searchParams.get('include_balance'), '1', 'Refresh must recompute the server balance');
+  assert.ok(elementsById.get('capitalBalanceVal').textContent.includes('175.00'), 'Displayed balance must reflect the edited amount');
+  assert.ok(getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML).includes('1'), 'Edited row must remain in the table');
+});
+
+test('30. Edit failure keeps modal open in edit mode with no refresh; retry succeeds on the same row', async () => {
+  const rows = [
+    { id: 601, uuid: 'uuid-601', type: 'deposit', amount: 5000, note: 'قابلة للتعديل', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000', deleted_at: null },
+  ];
+  const failServer = makeCapitalServer(rows, { loginUser: 'alice-edit30', failUpdate: true });
+  await AuthModule.login('alice-edit30', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+
+  await dispatchDocClick('', { action: 'edit-capital', id: '601' });
+  elementsById.get('dashModalAmount').value = '60.00';
+  elementsById.get('dashModalNote').value = 'محاولة معدلة';
+  failServer.reset();
+  await dispatchDocClick('btnDashModalSave');
+  await flushCapitalTicks();
+
+  assert.equal(failServer.capitalUpdateCalls().length, 1);
+  assert.equal(failServer.capitalListCalls().length, 0, 'Failed edit must NOT trigger a refresh');
+  assert.equal(elementsById.get('dashCapitalModal').classList.contains('hidden'), false, 'Failed edit must keep the modal open');
+  assert.ok(elementsById.get('dashModalMsg').textContent.includes('فشل تعديل الحركة'), 'Failed edit must display the server error');
+  assert.equal(rows[0].amount, 5000, 'Failed edit must not mutate the row');
+
+  const okServer = makeCapitalServer(rows, { loginUser: 'alice-edit30' });
+  await dispatchDocClick('btnDashModalSave');
+  await flushCapitalTicks();
+  assert.equal(okServer.capitalUpdateCalls().length, 1, 'Retry must PUT the same row again');
+  assert.equal(JSON.parse(okServer.capitalUpdateCalls()[0].body).id, 601);
+  assert.equal(elementsById.get('dashCapitalModal').classList.contains('hidden'), true, 'Successful retry must close the modal');
+  assert.ok(okServer.capitalListCalls().length >= 1, 'Successful retry must refresh');
+  assert.equal(rows[0].amount, 6000);
+  assert.equal(rows[0].note, 'محاولة معدلة');
+});
+
+test('31. Required date: dateless row cannot save until a valid date is chosen', async () => {
+  const rows = [
+    { id: 701, uuid: 'uuid-701', type: 'deposit', amount: 1000, note: 'بلا تاريخ', date: null, created_by: 'alice', created_at: '2026-12-19 10:00:00.000', deleted_at: null },
+  ];
+  const server = makeCapitalServer(rows, { loginUser: 'alice-edit31' });
+  await AuthModule.login('alice-edit31', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+
+  await dispatchDocClick('', { action: 'edit-capital', id: '701' });
+  assert.equal(elementsById.get('dashModalDate').value, '');
+  elementsById.get('dashModalAmount').value = '20.00';
+  elementsById.get('dashModalNote').value = 'تاريخ مطلوب';
+  server.reset();
+  await dispatchDocClick('btnDashModalSave');
+  await flushCapitalTicks();
+  assert.equal(server.capitalUpdateCalls().length, 0, 'Save with empty date must send no request');
+  assert.ok(elementsById.get('dashModalMsg').textContent.length > 0, 'Empty date must show an error');
+  assert.equal(elementsById.get('dashCapitalModal').classList.contains('hidden'), false);
+
+  elementsById.get('dashModalDate').value = '2026-12-19';
+  await dispatchDocClick('btnDashModalSave');
+  await flushCapitalTicks();
+  assert.equal(server.capitalUpdateCalls().length, 1, 'Save with a valid date must PUT');
+  assert.equal(rows[0].date, '2026-12-19');
+});
+
+test('32. Duplicate-submit protection: double-clicking save sends exactly one PUT', async () => {
+  const gate = deferred();
+  const rows = [
+    { id: 801, uuid: 'uuid-801', type: 'withdraw', amount: 3000, note: 'محمية من التكرار', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000', deleted_at: null },
+  ];
+  const server = makeCapitalServer(rows, { loginUser: 'alice-edit32', updateGate: gate.promise });
+  await AuthModule.login('alice-edit32', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+
+  await dispatchDocClick('', { action: 'edit-capital', id: '801' });
+  elementsById.get('dashModalAmount').value = '30.00';
+  server.reset();
+  const first = dispatchDocClick('btnDashModalSave');
+  const second = dispatchDocClick('btnDashModalSave');
+  gate.resolve();
+  await Promise.all([first, second]);
+  await flushCapitalTicks();
+  assert.equal(server.capitalUpdateCalls().length, 1, 'Double submit must send exactly one PUT');
+  assert.equal(rows[0].amount, 3000);
+  assert.equal(rows[0].type, 'withdraw', 'Type must remain withdraw');
+});
+
+test('33. Modal state-leak regressions: edit-close-then-deposit creates; create-close-then-edit updates only the edited row', async () => {
+  const rows = [
+    { id: 901, uuid: 'uuid-901', type: 'deposit', amount: 4000, note: 'أصلية', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000', deleted_at: null },
+  ];
+  const server = makeCapitalServer(rows, { loginUser: 'alice-edit33' });
+  await AuthModule.login('alice-edit33', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+  const creates = () => server.calls.filter((c) => c.url.includes('entities/capital/create.php'));
+
+  // Open edit, abandon it, then deposit: must CREATE a new movement, never PUT.
+  await dispatchDocClick('', { action: 'edit-capital', id: '901' });
+  elementsById.get('dashModalAmount').value = '111.11';
+  await dispatchDocClick('btnDashModalClose');
+  assert.equal(elementsById.get('dashCapitalModal').classList.contains('hidden'), true, 'Close must hide the modal');
+  await dispatchDocClick('btnCapitalDeposit');
+  assert.equal(elementsById.get('dashModalAmount').value, '', 'Deposit open must clear the abandoned edit amount');
+  assert.equal(elementsById.get('btnDashModalSave').textContent, 'حفظ الحركة');
+  elementsById.get('dashModalAmount').value = '10.00';
+  elementsById.get('dashModalDate').value = '2026-12-19';
+  elementsById.get('dashModalNote').value = 'إيداع بعد التعديل';
+  server.reset();
+  await dispatchDocClick('btnDashModalSave');
+  await flushCapitalTicks();
+  assert.equal(creates().length, 1, 'Deposit after abandoned edit must POST create');
+  assert.equal(server.capitalUpdateCalls().length, 0, 'Deposit after abandoned edit must NOT PUT');
+  assert.equal(rows.find((r) => r.id === 901).amount, 4000, 'Original row must be untouched by the create');
+
+  // Open withdraw-create, abandon it, then edit: must PUT only the edited row.
+  await dispatchDocClick('btnCapitalWithdraw');
+  elementsById.get('dashModalAmount').value = '5.00';
+  await dispatchDocClick('btnDashModalClose');
+  await dispatchDocClick('', { action: 'edit-capital', id: '901' });
+  assert.equal(elementsById.get('dashModalAmount').value, '40.00', 'Edit open must prefill the row, not abandoned create values');
+  elementsById.get('dashModalAmount').value = '45.00';
+  server.reset();
+  await dispatchDocClick('btnDashModalSave');
+  await flushCapitalTicks();
+  assert.equal(server.capitalUpdateCalls().length, 1, 'Edit after abandoned create must PUT');
+  assert.equal(creates().length, 0, 'Edit after abandoned create must NOT POST');
+  assert.equal(rows.find((r) => r.id === 901).amount, 4500);
+});
+
+test('34. User switch closes/resets edit mode; saving afterwards cannot PUT the previous user row', async () => {
+  const aliceRows = [
+    { id: 1001, uuid: 'uuid-1001', type: 'deposit', amount: 7000, note: 'تعديل معلق', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000', deleted_at: null },
+  ];
+  makeCapitalServer(aliceRows, { loginUser: 'alice-edit34' });
+  await AuthModule.login('alice-edit34', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+  await dispatchDocClick('', { action: 'edit-capital', id: '1001' });
+  assert.equal(elementsById.get('dashCapitalModal').classList.contains('hidden'), false, 'Edit modal must be open before the switch');
+
+  const bobRows = [
+    { id: 2001, uuid: 'uuid-2001', type: 'deposit', amount: 9000, note: 'بيان بوب', date: '2026-12-19', created_by: 'bob', created_at: '2026-12-19 10:00:00.000', deleted_at: null },
+  ];
+  const bobServer = makeCapitalServer(bobRows, { loginUser: 'bob-edit34' });
+  await AuthModule.login('bob-edit34', 'pw');
+  await initDashboardPage();
+  assert.equal(elementsById.get('dashCapitalModal').classList.contains('hidden'), true, 'User switch must close the edit modal');
+
+  bobServer.reset();
+  await dispatchDocClick('btnDashModalSave');
+  await flushCapitalTicks();
+  assert.equal(bobServer.capitalUpdateCalls().length, 0, 'Save after user switch must NOT PUT the previous user row');
+  assert.equal(bobServer.calls.filter((c) => c.url.includes('entities/capital/create.php')).length, 1, 'Save after user switch must behave as create mode');
+});
+
+test('35. Stale edit click is a no-op; editing a row out of the applied search refreshes correctly', async () => {
+  const rows = [
+    { id: 1101, uuid: 'uuid-1101', type: 'deposit', amount: 10000, note: 'مميز للبحث', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:02.000', deleted_at: null },
+    { id: 1102, uuid: 'uuid-1102', type: 'withdraw', amount: 1000, note: 'عادي', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:01.000', deleted_at: null },
+  ];
+  const server = makeCapitalServer(rows, { loginUser: 'alice-edit35' });
+  await AuthModule.login('alice-edit35', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+
+  server.reset();
+  await dispatchDocClick('', { action: 'edit-capital', id: '999999' });
+  assert.equal(elementsById.get('dashCapitalModal').classList.contains('hidden'), true, 'Stale edit click must not open the modal');
+  assert.equal(server.capitalUpdateCalls().length, 0);
+
+  await dispatchDocInput('capitalSearchInput', 'مميز');
+  await dispatchDocClick('btnCapitalSearch');
+  await flushCapitalTicks();
+  assert.ok(getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML).includes('1101'));
+
+  await dispatchDocClick('', { action: 'edit-capital', id: '1101' });
+  elementsById.get('dashModalNote').value = 'بدون كلمة البحث';
+  server.reset();
+  await dispatchDocClick('btnDashModalSave');
+  await flushCapitalTicks();
+  assert.equal(server.capitalUpdateCalls().length, 1);
+  assert.ok(!getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML).includes('1101'), 'Row edited out of the search must disappear from the filtered view');
+  assert.ok(elementsById.get('capitalBalanceVal').textContent.includes('90.00'), 'Balance must remain search-independent after the edit');
+});
+
+test('36. Delete-after-edit regression: edited row remains deletable exactly once', async () => {
+  const rows = [
+    { id: 1201, uuid: 'uuid-1201', type: 'deposit', amount: 3000, note: 'قابلة للحذف بعد التعديل', date: '2026-12-19', created_by: 'alice', created_at: '2026-12-19 10:00:00.000', deleted_at: null },
+  ];
+  const server = makeCapitalServer(rows, { loginUser: 'alice-edit36' });
+  await AuthModule.login('alice-edit36', 'pw');
+  await initDashboardPage();
+  syncCollapsedFromShell();
+  if (elementsById.get('capitalContent').classList.contains('hidden')) {
+    await dispatchDocClick('capitalHeader');
+  }
+
+  await dispatchDocClick('', { action: 'edit-capital', id: '1201' });
+  elementsById.get('dashModalAmount').value = '35.00';
+  await dispatchDocClick('btnDashModalSave');
+  await flushCapitalTicks();
+  assert.equal(rows.find((r) => r.id === 1201).amount, 3500, 'Edit must apply before delete');
+  assert.ok(getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML).includes('1201'), 'Edited row must still be listed');
+
+  server.reset();
+  await dispatchDocClick('', { action: 'delete-capital', id: '1201' });
+  await flushCapitalTicks();
+  assert.equal(server.calls.filter((c) => c.url.includes('entities/capital/delete.php')).length, 1, 'Delete after edit must fire exactly once');
+  assert.equal(rows.find((r) => r.id === 1201), undefined, 'Row must be deleted after edit');
+  assert.ok(!getRenderedRowIds(elementsById.get('capitalTableBody').innerHTML).includes('1201'));
 });

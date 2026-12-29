@@ -280,6 +280,8 @@ function _resetSectionStates() {
   _capitalState.errorMessage = '';
   _capitalState.loadMoreError = '';
   _capitalState.needsRefresh = false;
+
+  _closeCapitalModal();
 }
 
 // ─── PRIMARY CAPITAL TREASURY STORAGE LAYER ──────────────────────────────────
@@ -391,6 +393,47 @@ async function _addCapitalTransaction(username, type, amountCents, note, date) {
 
 async function _deleteCapitalTransaction(username, id) {
   await DashboardRepository.deleteTransaction(id, { username });
+  window.dispatchEvent(new CustomEvent('capital:changed'));
+}
+
+/**
+ * Format exact integer cents as a canonical decimal pounds string for the
+ * number input (e.g. 50 -> "0.50", 9007199254740991 -> "90071992547409.91").
+ * String slicing only — never float arithmetic.
+ */
+function _formatCapitalCentsForInput(cents) {
+  if (typeof cents !== 'number' || !Number.isSafeInteger(cents) || cents <= 0 || cents > MAX_CAPITAL_AMOUNT_CENTS) {
+    return '';
+  }
+  const digits = String(cents).padStart(3, '0');
+  return digits.slice(0, -2) + '.' + digits.slice(-2);
+}
+
+async function _updateCapitalTransaction(username, id, amountCents, note, date) {
+  const validId = (typeof id === 'number' && Number.isSafeInteger(id) && id > 0)
+    || (typeof id === 'string' && /^[1-9]\d*$/.test(id));
+  if (!validId) {
+    throw new Error('❌ معرف الحركة غير صالح');
+  }
+  if (
+    typeof amountCents !== 'number' ||
+    !Number.isSafeInteger(amountCents) ||
+    amountCents <= 0 ||
+    amountCents > MAX_CAPITAL_AMOUNT_CENTS
+  ) {
+    throw new Error('❌ يجب أن يكون المبلغ أكبر من صفر وضمن النطاق الرقمي الآمن');
+  }
+  if (typeof date !== 'string' || !_isValidCalendarIsoDate(date)) {
+    throw new Error('❌ تاريخ الحركة غير صالح (YYYY-MM-DD)');
+  }
+
+  const patch = {
+    amount: amountCents,
+    date,
+    description: String(note || '').trim(),
+  };
+
+  await DashboardRepository.updateTransaction(id, patch, { username });
   window.dispatchEvent(new CustomEvent('capital:changed'));
 }
 
@@ -1716,6 +1759,9 @@ function _renderCapitalSectionDOM() {
         <td style="color:#4b5563; max-width:250px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${_esc(t.note)}">${_esc(t.note)}</td>
         <td style="text-align:center; color:#6b7280;">${_esc(t.created_by)}</td>
         <td style="text-align:center;" class="no-print">
+          <button type="button" data-action="edit-capital" data-id="${_esc(t.id)}" style="background:none;border:none;cursor:pointer;font-size:0.875rem;" title="تعديل الحركة">
+            ✏️
+          </button>
           <button type="button" data-action="delete-capital" data-id="${_esc(t.id)}" style="background:none;border:none;cursor:pointer;font-size:0.875rem;" title="حذف الحركة">
             🗑️
           </button>
@@ -2039,20 +2085,26 @@ async function _printCapitalTreasury() {
 // ─── CAPITAL TREASURY MODAL OPERATIONS ────────────────────────────────────────
 
 let _modalTransactionType = TREASURY_ENTRY_TYPE.DEPOSIT; // 'deposit' or 'withdraw'
+let _modalMode = 'create'; // 'create' | 'edit'
+let _modalEditingId = null;
 
 function _openCapitalModal(type) {
   _modalTransactionType = type;
+  _modalMode = 'create';
+  _modalEditingId = null;
   const modal = document.getElementById('dashCapitalModal');
   const title = document.getElementById('dashModalTitle');
   const amount = document.getElementById('dashModalAmount');
   const date = document.getElementById('dashModalDate');
   const note = document.getElementById('dashModalNote');
   const msg = document.getElementById('dashModalMsg');
+  const btn = document.getElementById('btnDashModalSave');
 
   if (title) title.textContent = type === TREASURY_ENTRY_TYPE.DEPOSIT ? '➕ إيداع رأس مال في الخزنة الرئيسية' : '➖ سحب رأس مال من الخزنة الرئيسية';
   if (amount) amount.value = '';
   if (date) date.value = _todayISO();
   if (note) note.value = '';
+  if (btn) btn.textContent = 'حفظ الحركة';
   if (msg) { msg.textContent = ''; msg.classList.add('hidden'); }
 
   modal?.classList.remove('hidden');
@@ -2060,6 +2112,34 @@ function _openCapitalModal(type) {
 
 function _closeCapitalModal() {
   document.getElementById('dashCapitalModal')?.classList.add('hidden');
+  _modalMode = 'create';
+  _modalEditingId = null;
+}
+
+function _openCapitalEditModal(row) {
+  const check = _validateCapitalRow(row);
+  if (!check.valid) return;
+
+  _modalMode = 'edit';
+  _modalEditingId = row.id;
+  _modalTransactionType = row.type;
+
+  const modal = document.getElementById('dashCapitalModal');
+  const title = document.getElementById('dashModalTitle');
+  const amount = document.getElementById('dashModalAmount');
+  const date = document.getElementById('dashModalDate');
+  const note = document.getElementById('dashModalNote');
+  const msg = document.getElementById('dashModalMsg');
+  const btn = document.getElementById('btnDashModalSave');
+
+  if (title) title.textContent = row.type === TREASURY_ENTRY_TYPE.DEPOSIT ? '✏️ تعديل حركة إيداع رأس مال' : '✏️ تعديل حركة سحب رأس مال';
+  if (amount) amount.value = _formatCapitalCentsForInput(check.cents);
+  if (date) date.value = _isValidCalendarIsoDate(row.date) ? row.date : '';
+  if (note) note.value = String(row.note ?? row.description ?? '');
+  if (btn) btn.textContent = 'حفظ التعديل';
+  if (msg) { msg.textContent = ''; msg.classList.add('hidden'); }
+
+  modal?.classList.remove('hidden');
 }
 
 async function _saveCapitalTransactionFromModal() {
@@ -2101,7 +2181,11 @@ async function _saveCapitalTransactionFromModal() {
 
   try {
     const username = _currentUsername();
-    await _addCapitalTransaction(username, _modalTransactionType, amountCents, note, date);
+    if (_modalMode === 'edit') {
+      await _updateCapitalTransaction(username, _modalEditingId, amountCents, note, date);
+    } else {
+      await _addCapitalTransaction(username, _modalTransactionType, amountCents, note, date);
+    }
     _closeCapitalModal();
   } catch (err) {
     if (msgEl) { msgEl.textContent = err.message || '❌ حدث خطأ غير متوقع'; msgEl.classList.remove('hidden'); }
@@ -2283,6 +2367,17 @@ function _attachListeners() {
     }
     if (e.target.closest('#btnDashModalSave')) {
       await _saveCapitalTransactionFromModal();
+      return;
+    }
+
+    // Edit capital entry (opens the modal in edit mode; never mutates directly)
+    if (action === 'edit-capital') {
+      if (_isSavingCapital) return;
+      const entryId = e.target.dataset.id;
+      if (!entryId) return;
+      const row = _capitalState.items.find((t) => t && String(t.id) === String(entryId));
+      if (!row) return;
+      _openCapitalEditModal(row);
       return;
     }
 

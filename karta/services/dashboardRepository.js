@@ -46,5 +46,8 @@ export const DashboardRepository = {
   },
   async deleteTransaction(id, meta) {
     return DBProvider.delete('mainCapitalTreasury', id, meta);
+  },
+  async updateTransaction(id, patch, meta) {
+    return DBProvider.update('mainCapitalTreasury', id, patch, meta);
   }
 };

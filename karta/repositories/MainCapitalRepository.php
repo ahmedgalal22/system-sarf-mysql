@@ -151,6 +151,67 @@ class MainCapitalRepository {
         ];
     }
 
+    /**
+     * Strictly validate a Capital transaction update payload before any UPDATE.
+     * Only amount, description and date are editable; type, uuid and all
+     * identity/audit fields are never accepted here. Date is required.
+     *
+     * @param array<string, mixed> $data
+     * @return array{
+     *   amount: int,
+     *   description: ?string,
+     *   date: string
+     * }
+     */
+    public static function validateUpdatePayload(array $data): array {
+        if (!array_key_exists('amount', $data)) {
+            throw new InvalidArgumentException('المبلغ مطلوب');
+        }
+        $rawAmount = $data['amount'];
+        if (!is_int($rawAmount)) {
+            if (
+                PHP_INT_SIZE < 8
+                && is_float($rawAmount)
+                && is_finite($rawAmount)
+                && floor($rawAmount) === $rawAmount
+                && $rawAmount > PHP_INT_MAX
+            ) {
+                throw new InvalidArgumentException('المبلغ يتجاوز النطاق المدعوم على بيئة PHP 32-bit');
+            }
+            throw new InvalidArgumentException('المبلغ يجب أن يكون عدداً صحيحاً موجباً بالقرش');
+        }
+        if ($rawAmount <= 0) {
+            throw new InvalidArgumentException('يجب أن يكون المبلغ أكبر من صفر');
+        }
+        if (!self::isWithinExactIntegerBounds((string)$rawAmount, self::MAX_AMOUNT_CENTS_STR)) {
+            throw new InvalidArgumentException('المبلغ يتجاوز الحد الأقصى المسموح به');
+        }
+
+        if (
+            !array_key_exists('date', $data)
+            || !is_string($data['date'])
+            || preg_match(self::DATE_PATTERN, $data['date'], $dateParts) !== 1
+            || !checkdate((int)$dateParts[2], (int)$dateParts[3], (int)$dateParts[1])
+        ) {
+            throw new InvalidArgumentException('تاريخ الحركة غير صالح (YYYY-MM-DD)');
+        }
+        $date = $data['date'];
+
+        if (array_key_exists('description', $data) && $data['description'] !== null && !is_string($data['description'])) {
+            throw new InvalidArgumentException('البيان غير صالح');
+        }
+        if (array_key_exists('note', $data) && $data['note'] !== null && !is_string($data['note'])) {
+            throw new InvalidArgumentException('الملاحظة غير صالحة');
+        }
+        $description = $data['description'] ?? $data['note'] ?? null;
+
+        return [
+            'amount'      => $rawAmount,
+            'description' => $description,
+            'date'        => $date,
+        ];
+    }
+
     public function getById(int $id): ?array {
         $stmt = $this->db->prepare('SELECT *, description AS note FROM main_capital_treasury WHERE id = :id AND deleted_at IS NULL LIMIT 1');
         $stmt->execute([':id' => $id]);
@@ -430,6 +491,35 @@ class MainCapitalRepository {
         $stmt->bindValue(':created_by', $validated['username'], PDO::PARAM_STR);
         $stmt->execute();
         return $this->getById((int)$this->db->lastInsertId());
+    }
+
+    public function update(int $id, string $username, array $data): ?array {
+        $validated = self::validateUpdatePayload($data);
+        $stmt = $this->db->prepare(
+            'UPDATE main_capital_treasury
+             SET amount = :amount, description = :description, date = :date,
+                 updated_by = :updated_by, updated_at = NOW(3)
+             WHERE id = :id AND username = :u AND deleted_at IS NULL'
+        );
+        $stmt->bindValue(':amount', $validated['amount'], PDO::PARAM_INT);
+        $stmt->bindValue(
+            ':description',
+            $validated['description'],
+            $validated['description'] === null ? PDO::PARAM_NULL : PDO::PARAM_STR
+        );
+        $stmt->bindValue(':date', $validated['date'], PDO::PARAM_STR);
+        $stmt->bindValue(':updated_by', $username, PDO::PARAM_STR);
+        $stmt->bindValue(':id', $id, PDO::PARAM_INT);
+        $stmt->bindValue(':u', $username, PDO::PARAM_STR);
+        $stmt->execute();
+        if ($stmt->rowCount() > 0) {
+            return $this->getById($id);
+        }
+        // rowCount() === 0 is ambiguous: values unchanged, or the row was
+        // concurrently deleted / is not owned. Re-fetch and verify strict
+        // ownership and active status before reporting success.
+        $fresh = $this->getById($id);
+        return ($fresh !== null && $fresh['username'] === $username) ? $fresh : null;
     }
 
     public function softDelete(int $id, string $username): bool {
