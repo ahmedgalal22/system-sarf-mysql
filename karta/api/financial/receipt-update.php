@@ -92,8 +92,8 @@ try {
         }
 
         // 3. Reverse old receipt-creation entries
-        $treasuryRepo->reverseByReference(strval($receiptId), 'receipt', $username);
-        $ledgerRepo->reverseByReference(strval($receiptId), 'receipt', $username);
+        $treasuryRepo->reverseByReferenceForUser($username, strval($receiptId), 'receipt');
+        $ledgerRepo->reverseByReferenceForUser($username, strval($receiptId), 'receipt');
 
         // 4. Apply new receipt-creation entries
         $ledgerResults = [];

@@ -96,7 +96,7 @@ try {
         // Reverse linked ledger entries
         $isSalfaWithClient = ($existing['effect'] ?? '') === 'salfa' && !empty($existing['reference_id']) && !empty($existing['client_id']);
         if ($isSalfaWithClient) {
-            $ledgerRepo->reverseByReference($existing['reference_id'], $existing['reference_type'] ?? 'salfa', $username);
+            $ledgerRepo->reverseByReferenceForUser($username, (string)$existing['reference_id'], $existing['reference_type'] ?? 'salfa');
         }
 
         // Reverse advance allocation: restore 'paid' on the ORIGINAL receipt

@@ -147,7 +147,7 @@ try {
         // Update linked ledger entries if this is a salfa with client
         $isSalfaWithClient = ($existing['effect'] ?? '') === 'salfa' && !empty($existing['reference_id']) && !empty($existing['client_id']);
         if ($isSalfaWithClient) {
-            $ledgerEntries = $ledgerRepo->getByReference($existing['reference_id']);
+            $ledgerEntries = $ledgerRepo->getByReferenceForUser($username, (string)$existing['reference_id']);
             foreach ($ledgerEntries as $le) {
                 if ($le['is_reversed']) continue;
                 $ledgerPatch = [];

@@ -21,7 +21,7 @@ try {
     // Check for specific reference_id lookup (original behavior)
     $refId = sanitizeString($_GET['reference_id'] ?? null);
     if ($refId !== '') {
-        jsonSuccess($repo->getByReference($refId));
+        jsonSuccess($repo->getByReferenceForUser($username, $refId));
     }
 
     // Build filtered query dynamically

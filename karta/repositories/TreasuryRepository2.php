@@ -272,22 +272,16 @@ class TreasuryRepo {
         return $stmt->fetchAll();
     }
 
-    public function getByReference(string $referenceId): array {
-        $stmt = $this->db->prepare(
-            'SELECT * FROM treasury WHERE reference_id = :rid AND deleted_at IS NULL ORDER BY created_at DESC'
-        );
-        $stmt->execute([':rid' => $referenceId]);
-        return $stmt->fetchAll();
-    }
-
     /**
-     * Get active (non-reversed) entries for a reference — used for _assertNotApplied equivalent.
+     * Get all entries matching a reference, scoped to a specific user.
+     * Same semantics as the former getByReference() (all rows incl. reversed,
+     * deleted excluded, newest first) with the username enforced in SQL.
      */
-    public function getActiveByReference(string $referenceId, string $referenceType): array {
+    public function getByReferenceForUser(string $username, string $referenceId): array {
         $stmt = $this->db->prepare(
-            'SELECT * FROM treasury WHERE reference_id = :rid AND reference_type = :rt AND is_reversed = 0 AND deleted_at IS NULL'
+            'SELECT * FROM treasury WHERE username = :u AND reference_id = :rid AND deleted_at IS NULL ORDER BY created_at DESC'
         );
-        $stmt->execute([':rid' => $referenceId, ':rt' => $referenceType]);
+        $stmt->execute([':u' => $username, ':rid' => $referenceId]);
         return $stmt->fetchAll();
     }
 
@@ -389,21 +383,8 @@ class TreasuryRepo {
     }
 
     /**
-     * Reverse all active entries matching a reference — sets is_reversed = true.
-     * Returns count of reversed entries.
-     */
-    public function reverseByReference(string $referenceId, string $referenceType, string $username): int {
-        $now = (new DateTime('now', new DateTimeZone('Africa/Cairo')))->format('Y-m-d H:i:s.v');
-        $stmt = $this->db->prepare(
-            'UPDATE treasury SET is_reversed = 1, reversed_at = :now, reversed_by = :u, updated_at = NOW(3)
-             WHERE reference_id = :rid AND reference_type = :rt AND is_reversed = 0 AND deleted_at IS NULL'
-        );
-        $stmt->execute([':rid' => $referenceId, ':rt' => $referenceType, ':u' => $username, ':now' => $now]);
-        return $stmt->rowCount();
-    }
-
-    /**
      * Reverse all active entries matching a reference scoped to a specific user.
+     * Returns count of reversed entries.
      */
     public function reverseByReferenceForUser(
         string $username,

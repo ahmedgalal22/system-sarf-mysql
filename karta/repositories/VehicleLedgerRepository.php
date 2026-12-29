@@ -40,19 +40,16 @@ class VehicleLedgerRepository {
         return $stmt->fetchAll();
     }
 
-    public function getByReference(string $referenceId): array {
+    /**
+     * Get all entries matching a reference, scoped to a specific user.
+     * Same semantics as the former getByReference() (all rows incl. reversed,
+     * deleted excluded, newest first) with the username enforced in SQL.
+     */
+    public function getByReferenceForUser(string $username, string $referenceId): array {
         $stmt = $this->db->prepare(
-            'SELECT * FROM vehicle_ledger WHERE reference_id = :rid AND deleted_at IS NULL ORDER BY created_at DESC'
+            'SELECT * FROM vehicle_ledger WHERE username = :u AND reference_id = :rid AND deleted_at IS NULL ORDER BY created_at DESC'
         );
-        $stmt->execute([':rid' => $referenceId]);
-        return $stmt->fetchAll();
-    }
-
-    public function getActiveByReference(string $referenceId, string $referenceType): array {
-        $stmt = $this->db->prepare(
-            'SELECT * FROM vehicle_ledger WHERE reference_id = :rid AND reference_type = :rt AND is_reversed = 0 AND deleted_at IS NULL'
-        );
-        $stmt->execute([':rid' => $referenceId, ':rt' => $referenceType]);
+        $stmt->execute([':u' => $username, ':rid' => $referenceId]);
         return $stmt->fetchAll();
     }
 
@@ -139,16 +136,6 @@ class VehicleLedgerRepository {
         $fields[] = 'updated_at = NOW(3)';
         $this->db->prepare('UPDATE vehicle_ledger SET ' . implode(', ', $fields) . ' WHERE id = :id AND deleted_at IS NULL')->execute($params);
         return $this->getById($id);
-    }
-
-    public function reverseByReference(string $referenceId, string $referenceType, string $username): int {
-        $now = (new DateTime('now', new DateTimeZone('Africa/Cairo')))->format('Y-m-d H:i:s.v');
-        $stmt = $this->db->prepare(
-            'UPDATE vehicle_ledger SET is_reversed = 1, reversed_at = :now, reversed_by = :u, updated_at = NOW(3)
-             WHERE reference_id = :rid AND reference_type = :rt AND is_reversed = 0 AND deleted_at IS NULL'
-        );
-        $stmt->execute([':rid' => $referenceId, ':rt' => $referenceType, ':u' => $username, ':now' => $now]);
-        return $stmt->rowCount();
     }
 
     /**
@@ -298,7 +285,8 @@ class VehicleLedgerRepository {
         $revStmt = $this->db->prepare(
             "UPDATE vehicle_ledger
              SET is_reversed = 1, reversed_at = :now, reversed_by = :u, updated_at = NOW(3)
-             WHERE reference_id = :rid
+             WHERE username = :owner_u
+               AND reference_id = :rid
                AND reference_type = 'receipt'
                AND client_type = 'office'
                AND type = 'OFFICE_WITHDRAW_AUTO'
@@ -306,6 +294,7 @@ class VehicleLedgerRepository {
                AND deleted_at IS NULL"
         );
         $revStmt->execute([
+            ':owner_u' => $username,
             ':rid' => $receiptId,
             ':u'   => $username,
             ':now' => $now,
