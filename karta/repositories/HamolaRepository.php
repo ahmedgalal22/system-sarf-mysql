@@ -224,9 +224,9 @@ class HamolaRepository {
 
     public function softDelete(int $id, string $username): bool {
         $stmt = $this->db->prepare(
-            'UPDATE hamola_details SET deleted_at = NOW(3), deleted_by = :u, updated_by = :u WHERE id = :id AND deleted_at IS NULL'
+            'UPDATE hamola_details SET deleted_at = NOW(3), deleted_by = :deleted_by, updated_by = :updated_by WHERE id = :id AND deleted_at IS NULL'
         );
-        $stmt->execute([':id' => $id, ':u' => $username]);
+        $stmt->execute([':id' => $id, ':deleted_by' => $username, ':updated_by' => $username]);
         return $stmt->rowCount() > 0;
     }
 
